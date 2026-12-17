@@ -45,10 +45,17 @@ ROUTE 1 — pull-based generation service:
 - Submit jobs by POSTing JSON {type, prompt, request_id, references} to
   the service webhook (Bearer token from the secure vault; register only
   its host). type is "image" or "video". Generate a unique request_id per
-  job and REUSE it on any retry of the same job (idempotency key): if the
-  service dedupes by request_id, a retry cannot double-spend; if it does
-  not, never auto-retry an ambiguous submission — reconcile against the
-  index first. References (image/audio) are passed explicitly as file IDs
+  job, persist it durably BEFORE submitting, and REUSE it on any retry of
+  the same job. Deduplication by request_id is a capability that must be
+  explicitly VERIFIED (tested: resubmitting the same request_id returns
+  the same job without double-charging) and defaults to false. Unless it
+  is verified, never auto-retry an ambiguous submission — a 500/502/503
+  or timeout can arrive after the provider accepted a paid job — instead
+  hold the persisted request_id and reconcile against the provider/index
+  before any retry. Honour Retry-After within a cap, or defer. The
+  request_id is exposed/returned even on failed or ambiguous submissions
+  so the held job can always be found. References (image/audio) are
+  passed explicitly as file IDs
   or URLs the service can fetch, per that provider's upload contract —
   a reference mentioned only in prose is not submitted.
 - Rights: only submit reference images, music, and voices you own or have
@@ -123,7 +130,11 @@ ALWAYS:
 3. Write a client helper: `submit(type, prompt, references=[]) ->
    request_id` (references actually included in the submission body, auth
    header actually sent — see code), `poll(request_id) -> status`,
-   `download(file_id) -> path`. Provider-specific upload/authentication
+   `download(file_id) -> path`. Persist the request_id durably before
+   submitting and on every outcome; treat provider deduplication as
+   unverified (default false) until you have tested it, and hold +
+   reconcile ambiguous 5xx/timeout submissions instead of auto-retrying.
+   Provider-specific upload/authentication
    differs: some services take Drive file IDs, some signed URLs, some
    multipart uploads; implement your provider's contract and label
    anything unrun as a skeleton.
@@ -177,14 +188,59 @@ WEBHOOK_HOST = "your-automation.example.com"
 INDEX_FILE_ID = "YOUR_INDEX_JSON_FILE_ID"   # in the shared Drive folder
 AUTH_HEADER = "Bearer YOUR_WEBHOOK_TOKEN"   # placeholder; vault injects
                                             # the real token, host-scoped
-MAX_SUBMIT_ATTEMPTS = 2                     # bounded retries / spend
+MAX_SUBMIT_ATTEMPTS = 2        # only ever used when dedup is VERIFIED
+MAX_RETRY_AFTER_S = 60         # longer Retry-After = defer, do not sleep
+
+# In-memory sketch of the submission ledger. In production pass a durable
+# persist_request_id callback (file/DB, fsync'd) so the ID survives a
+# crash; the request ID is persisted BEFORE the first submit attempt and
+# updated on every outcome, including failed/ambiguous ones.
+SUBMISSION_LEDGER = {}
+
+def _persist(request_id, state, persist_request_id):
+    record = {"request_id": request_id, "state": state}
+    if persist_request_id is not None:
+        persist_request_id(request_id, record)
+    else:
+        SUBMISSION_LEDGER[request_id] = record
+    return record
+
+class SubmissionFailed(Exception):
+    """Definite failure (auth/policy/validation). Carries request_id."""
+    def __init__(self, request_id, message):
+        super().__init__(f"{message} (request_id={request_id})")
+        self.request_id = request_id
+
+class AmbiguousSubmission(Exception):
+    """The provider may have accepted a paid job but the response was
+    lost/5xx/timeout. Carries request_id: HOLD and reconcile against the
+    provider/index before any retry — never blindly resubmit."""
+    def __init__(self, request_id, message):
+        super().__init__(f"{message} (request_id={request_id})")
+        self.request_id = request_id
+
+def _retry_after_s(error):
+    try:
+        return int(error.headers.get("Retry-After"))
+    except (AttributeError, TypeError, ValueError):
+        return None
 
 def submit(job_type, prompt, reference_file_ids=(), audio_file_id=None,
            request_id=None, opener=urllib.request.urlopen,
-           sleep=time.sleep):
-    """Submit one job. request_id is the idempotency key: generate once,
-    reuse on retry so a deduping service cannot double-charge. Reference
-    image/audio file IDs are part of the body the service receives."""
+           sleep=time.sleep, provider_dedup_verified=False,
+           persist_request_id=None, reconcile=None):
+    """Submit one job and return its request_id.
+
+    provider_dedup_verified defaults to False: deduplication by
+    request_id is an explicitly VERIFIED provider capability (you have
+    tested that resubmitting the same request_id returns the same job
+    without double-charging), never an assumption. Without it, an
+    ambiguous 500/502/503/timeout is never auto-retried, because the
+    provider may already have accepted (and charged for) the job: the
+    persisted request_id is held and reconciled first. reconcile, if
+    given, is called with the request_id and returns a truthy job/status
+    if the provider/index already has it.
+    """
     request_id = request_id or uuid.uuid4().hex
     references = [{"kind": "image", "file_id": fid}
                   for fid in reference_file_ids]
@@ -194,7 +250,9 @@ def submit(job_type, prompt, reference_file_ids=(), audio_file_id=None,
         "type": job_type, "prompt": prompt,
         "request_id": request_id, "references": references,
     }).encode()
-    for attempt in range(MAX_SUBMIT_ATTEMPTS):
+    _persist(request_id, "pending", persist_request_id)
+    attempts = MAX_SUBMIT_ATTEMPTS if provider_dedup_verified else 1
+    for attempt in range(attempts):
         req = urllib.request.Request(
             f"https://{WEBHOOK_HOST}/jobs", data=body, method="POST",
             headers={"Content-Type": "application/json",
@@ -202,16 +260,61 @@ def submit(job_type, prompt, reference_file_ids=(), audio_file_id=None,
         try:
             with opener(req, timeout=60) as r:
                 r.read()
+            _persist(request_id, "accepted", persist_request_id)
             return request_id
         except urllib.error.HTTPError as e:
-            if e.code not in (429, 500, 502, 503) or \
-                    attempt == MAX_SUBMIT_ATTEMPTS - 1:
-                raise            # policy/auth errors: stop, do not evade
-            sleep(min(2 ** attempt * 5, 30))
+            if e.code == 429:
+                # Explicit rate-limit rejection: honour Retry-After, or
+                # defer. Never sleep unboundedly or hammer the provider.
+                delay = _retry_after_s(e)
+                if delay is None or delay > MAX_RETRY_AFTER_S \
+                        or attempt == attempts - 1:
+                    _persist(request_id, "deferred-rate-limited",
+                             persist_request_id)
+                    raise AmbiguousSubmission(
+                        request_id,
+                        "rate limited; deferred, reconcile before retry")
+                sleep(delay)
+                continue
+            if e.code in (500, 502, 503):
+                # Ambiguous: the job may already be accepted and paid for.
+                if provider_dedup_verified and attempt < attempts - 1:
+                    delay = _retry_after_s(e)
+                    if delay is not None and delay > MAX_RETRY_AFTER_S:
+                        _persist(request_id, "deferred-retry-after",
+                                 persist_request_id)
+                        raise AmbiguousSubmission(
+                            request_id, "Retry-After too long; deferred")
+                    sleep(delay if delay is not None
+                          else min(2 ** attempt * 5, 30))
+                    continue
+                _persist(request_id, "held-ambiguous", persist_request_id)
+                if reconcile is not None and reconcile(request_id):
+                    _persist(request_id, "accepted-reconciled",
+                             persist_request_id)
+                    return request_id
+                raise AmbiguousSubmission(
+                    request_id,
+                    f"HTTP {e.code} after possible acceptance; held for "
+                    "reconciliation, not resubmitted")
+            _persist(request_id, f"failed-http-{e.code}",
+                     persist_request_id)
+            raise SubmissionFailed(request_id, f"HTTP {e.code}")
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            # Timeout/connection loss is ambiguous for the same reason.
+            if provider_dedup_verified and attempt < attempts - 1:
+                sleep(min(2 ** attempt * 5, 30))
+                continue
+            _persist(request_id, "held-ambiguous", persist_request_id)
+            if reconcile is not None and reconcile(request_id):
+                _persist(request_id, "accepted-reconciled",
+                         persist_request_id)
+                return request_id
+            raise AmbiguousSubmission(
+                request_id,
+                f"{type(e).__name__} after possible acceptance; held for "
+                "reconciliation, not resubmitted")
     raise RuntimeError("unreachable")
-    # Ambiguous failure (timeout after the service may have accepted):
-    # do NOT blindly resubmit unless the service dedupes by request_id —
-    # reconcile by polling the index for this request_id first.
 
 def wait_for_result(request_id, drive_download, timeout_s=1800,
                     sleep=time.sleep, clock=time.time):
@@ -260,8 +363,8 @@ def claim_one(gateway_call):
 Mock tests (fake opener; no network, no credits spent):
 
 ```python
-# test_video_mocks.py — submit() in scope.
-import io, json
+# test_video_mocks.py — submit() in scope. Fake provider only.
+import email.message, io, json, urllib.error
 
 class FakeResponse(io.BytesIO):
     def __enter__(self): return self
@@ -283,6 +386,67 @@ assert {"kind": "image", "file_id": "YOUR_REF_FILE_ID"} in \
 assert {"kind": "audio", "file_id": "YOUR_VOICE_FILE_ID"} in \
     seen["body"]["references"]
 assert seen["auth"] == "Bearer YOUR_WEBHOOK_TOKEN"  # header really sent
+assert SUBMISSION_LEDGER[rid]["state"] == "accepted"
+
+def http_error(code, retry_after=None):
+    headers = email.message.Message()
+    if retry_after is not None:
+        headers["Retry-After"] = str(retry_after)
+    return urllib.error.HTTPError("https://example.test/jobs", code,
+                                  "error", headers, None)
+
+# Fake provider: ACCEPTS (and would charge for) the job, then returns 502.
+# A non-idempotent route (dedup NOT verified, the default) must submit
+# exactly once, persist + expose the request_id, and hold for reconcile.
+accepted = []
+def accept_then_502(req, timeout):
+    accepted.append(json.loads(req.data)["request_id"])
+    raise http_error(502)
+persisted = {}
+try:
+    submit("video", "market walk", opener=accept_then_502,
+           sleep=lambda s: None,
+           persist_request_id=lambda r, rec: persisted.__setitem__(r, rec),
+           reconcile=lambda r: None)   # index does not show it (yet)
+    raise AssertionError("ambiguous 502 must not return success")
+except AmbiguousSubmission as e:
+    held_id = e.request_id
+assert len(accepted) == 1, accepted        # never submitted twice
+assert accepted[0] == held_id              # ID exposed on the failure
+assert persisted[held_id]["state"] == "held-ambiguous"
+
+# Same ambiguity, but reconciliation finds the accepted job: return the
+# same request_id, still with exactly one submission.
+accepted.clear(); persisted.clear()
+rid2 = submit("video", "market walk", opener=accept_then_502,
+              sleep=lambda s: None,
+              persist_request_id=lambda r, rec: persisted.__setitem__(r, rec),
+              reconcile=lambda r: {"status": "running"})
+assert len(accepted) == 1 and accepted[0] == rid2
+assert persisted[rid2]["state"] == "accepted-reconciled"
+
+# Only with VERIFIED dedup may a 502 be retried, reusing the request_id.
+calls = []
+def flaky(req, timeout):
+    calls.append(json.loads(req.data)["request_id"])
+    if len(calls) == 1:
+        raise http_error(503)
+    return FakeResponse(b"{}")
+rid3 = submit("video", "market walk", opener=flaky,
+              sleep=lambda s: None, provider_dedup_verified=True)
+assert calls == [rid3, rid3]
+
+# Retry-After longer than the cap: defer with the ID, do not sleep/retry.
+slept = []
+def rate_limited(req, timeout):
+    raise http_error(429, retry_after=3600)
+try:
+    submit("video", "market walk", opener=rate_limited,
+           sleep=slept.append, provider_dedup_verified=True)
+    raise AssertionError("long Retry-After must defer")
+except AmbiguousSubmission as e:
+    assert e.request_id
+assert slept == []
 print("mock tests passed")
 ```
 

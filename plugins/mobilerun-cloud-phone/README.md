@@ -89,10 +89,16 @@ WHAT THE PHONE IS FOR
 VERIFY BEFORE CLAIMING
 - After connecting, do a harmless read first (list devices, note state)
   before any device action.
-- Wrap every session in try/finally: the device is stopped after success,
-  failure, AND timeout. Confirm the stopped state by reading it back; if
-  stopping fails, report that loudly at once (minutes are burning) and
-  keep retrying/alerting — never silently leave a device running.
+- Wrap every session in try/finally with resume_device() INSIDE the
+  protected block: the device stop is attempted after success, task
+  failure, session timeout, resume failure, AND an uncertain resume
+  (started, then raised/timed out). Apply actual per-operation timeouts
+  to resume/tasks/stop/read-back, not just clock checks between tasks.
+  Confirm stopping only from a provider-confirmed stopped state on
+  read-back (handle read-back exceptions; "ready" is not stopped); if
+  stopping cannot be confirmed, alert loudly at once (minutes may be
+  burning) with manual-stop instructions — never silently leave a device
+  running or claim it stopped.
 - After a session, confirm the device is stopped and report what was done
   on it, item by item, with approximate minutes used.
 ```
@@ -142,50 +148,96 @@ with explicit consent for persistent access):
 
 MCP client sketch (tool names come from the server's live tool list —
 discover them, do not hard-code from memory). The session wrapper is the
-point: cleanup in `finally`, stopped state confirmed, stop failures
-reported, never swallowed:
+point: resume inside the protected block, cleanup in `finally` even on
+uncertain resume, per-operation timeouts, stopped state confirmed only
+from provider-confirmed stopped states, stop/read-back failures reported,
+never swallowed:
 
 ```python
 #!/usr/bin/env python3
 """Mobilerun session wrapper sketch. OAuth token lives in the vault;
 client.* are the MCP tools you discovered from the live tool list."""
-import time
+import concurrent.futures, time
+
+# Only provider-confirmed stopped states count as stopped. "ready" does
+# NOT: a ready device may be running and metering minutes.
+STOPPED_STATES = {"stopped", "off"}
+
+def call_with_timeout(fn, timeout_s, *args):
+    """Actual per-operation timeout: the call itself is bounded, not just
+    a clock check between tasks. A timed-out operation may still complete
+    provider-side, which is why cleanup runs on uncertain results too."""
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        return executor.submit(fn, *args).result(timeout=timeout_s)
+    finally:
+        executor.shutdown(wait=False)
 
 def run_session(client, device_id, tasks, timeout_s=900,
+                operation_timeout_s=120,
                 clock=time.time, sleep=time.sleep):
     """Resume -> batched app-only tasks -> stop, whatever happens.
-    Returns a report dict; raises only after cleanup has been attempted."""
+    resume_device() is INSIDE the protected block: a resume that starts
+    the device and then raises (or times out) still triggers cleanup.
+    Returns a report dict; stopping is only claimed when the provider
+    confirms a stopped state on read-back."""
     started = clock()
     report = {"done": [], "failed": [], "stopped": False,
-              "stop_error": None}
-    client.resume_device(device_id)
+              "stop_error": None, "resume_error": None,
+              "readback_error": None}
+    resume_attempted = False
     try:
-        for name, task in tasks:
-            if clock() - started > timeout_s:
-                report["failed"].append((name, "session timeout"))
-                break
-            try:
-                task(client, device_id)
-                report["done"].append(name)
-            except Exception as e:      # one task failing stops nothing
-                report["failed"].append((name, str(e)[:200]))
-    finally:
-        # Cleanup after success, failure, and timeout alike.
+        resume_attempted = True        # from here, cleanup always runs
         try:
-            client.stop_device(device_id)
+            call_with_timeout(client.resume_device,
+                              operation_timeout_s, device_id)
         except Exception as e:
-            report["stop_error"] = str(e)[:200]
-        # Confirm stopped by reading state back; do not assume.
-        for _ in range(12):
-            state = client.get_device(device_id).get("state")
-            if state in ("stopped", "ready", "off"):
-                report["stopped"] = True
-                break
-            sleep(5)
-        if not report["stopped"]:
-            # Loud, immediate: metered minutes may still be burning.
-            report["stop_error"] = (report["stop_error"] or
-                                    "device not confirmed stopped")
+            # Uncertain resume: the device may be running. Record it,
+            # skip the tasks, and let finally attempt cleanup.
+            report["resume_error"] = str(e)[:200]
+            report["failed"].append(("resume", report["resume_error"]))
+        else:
+            for name, task in tasks:
+                remaining = timeout_s - (clock() - started)
+                if remaining <= 0:
+                    report["failed"].append((name, "session timeout"))
+                    break
+                try:
+                    call_with_timeout(task, min(operation_timeout_s,
+                                                remaining),
+                                      client, device_id)
+                    report["done"].append(name)
+                except Exception as e:  # one task failing stops nothing
+                    report["failed"].append((name, str(e)[:200]))
+    finally:
+        if resume_attempted:
+            # Cleanup after success, task failure, session timeout,
+            # resume failure, and uncertain resume alike.
+            try:
+                call_with_timeout(client.stop_device,
+                                  operation_timeout_s, device_id)
+            except Exception as e:
+                report["stop_error"] = str(e)[:200]
+            # Confirm stopped by reading state back; do not assume, and
+            # handle read-back exceptions instead of crashing cleanup.
+            for _ in range(12):
+                try:
+                    state = call_with_timeout(
+                        client.get_device, operation_timeout_s,
+                        device_id).get("state")
+                except Exception as e:
+                    report["readback_error"] = str(e)[:200]
+                    state = None
+                if state in STOPPED_STATES:
+                    report["stopped"] = True
+                    report["readback_error"] = None
+                    break
+                sleep(5)
+            if not report["stopped"]:
+                # Loud, immediate: metered minutes may still be burning.
+                detail = report["stop_error"] or report["readback_error"] \
+                    or "device not confirmed stopped"
+                report["stop_error"] = detail
     report["minutes_approx"] = round((clock() - started) / 60, 1)
     if report["stop_error"]:
         print("URGENT: stop problem:", report["stop_error"],
@@ -199,29 +251,72 @@ def run_session(client, device_id, tasks, timeout_s=900,
 Mock tests (fake client; no device, no minutes spent):
 
 ```python
-# test_mobilerun_mocks.py — run_session in scope.
+# test_mobilerun_mocks.py — run_session in scope. Fake client only.
+import time as _time
+
 class FakeClient:
-    def __init__(self, stop_fails=False):
-        self.calls, self.stop_fails = [], stop_fails
-    def resume_device(self, d): self.calls.append("resume")
+    def __init__(self, stop_fails=False, resume_fails_after_start=False,
+                 get_fails=False):
+        self.calls = []
+        self.stop_fails = stop_fails
+        self.resume_fails_after_start = resume_fails_after_start
+        self.get_fails = get_fails
+        self.running = False
+    def resume_device(self, d):
+        self.calls.append("resume")
+        self.running = True            # device started...
+        if self.resume_fails_after_start:
+            raise RuntimeError("resume response lost")   # ...then raised
     def stop_device(self, d):
         self.calls.append("stop")
-        if self.stop_fails: raise RuntimeError("stop refused")
+        if self.stop_fails:
+            raise RuntimeError("stop refused")
+        self.running = False
     def get_device(self, d):
-        return {"state": "running" if self.stop_fails else "stopped"}
+        self.calls.append("get")
+        if self.get_fails:
+            raise RuntimeError("get-device failed")
+        return {"state": "running" if self.running else "stopped"}
 
 # Task failure still stops the device (try/finally).
 c = FakeClient()
 def boom(client, d): raise RuntimeError("app crashed")
 r = run_session(c, "dev-1", [("highlights", boom)],
                 sleep=lambda s: None)
-assert c.calls == ["resume", "stop"] and r["stopped"] and r["failed"]
+assert c.calls[0] == "resume" and "stop" in c.calls
+assert r["stopped"] and r["failed"] and not c.running
+
+# Resume starts the device and THEN raises: cleanup is still attempted,
+# tasks do not run, and the confirmed stop is reported.
+c = FakeClient(resume_fails_after_start=True)
+ran = []
+r = run_session(c, "dev-1",
+                [("highlights", lambda client, d: ran.append(1))],
+                sleep=lambda s: None)
+assert ran == [] and r["resume_error"]
+assert "stop" in c.calls and r["stopped"] and not c.running
+
+# get-device read-back failure: stop is attempted, stopping is NOT
+# claimed, and the report carries a clear alert.
+c = FakeClient(get_fails=True)
+r = run_session(c, "dev-1", [("noop", lambda client, d: None)],
+                sleep=lambda s: None)
+assert "stop" in c.calls
+assert not r["stopped"] and r["stop_error"] and r["readback_error"]
 
 # Stop failure is confirmed-by-readback and reported, never swallowed.
 c = FakeClient(stop_fails=True)
 r = run_session(c, "dev-1", [("noop", lambda client, d: None)],
                 sleep=lambda s: None)
 assert not r["stopped"] and r["stop_error"]
+
+# Per-operation timeout: a hung task is bounded by operation_timeout_s,
+# not merely noticed at the next clock check, and cleanup still runs.
+c = FakeClient()
+r = run_session(c, "dev-1",
+                [("hung", lambda client, d: _time.sleep(5))],
+                operation_timeout_s=0.05, sleep=lambda s: None)
+assert r["failed"] and "stop" in c.calls and r["stopped"]
 print("mock tests passed")
 ```
 
@@ -266,10 +361,12 @@ device, currently stopped; no device created, reset, or released.
   verify issuer/HTTPS host, request minimal scopes, and re-run discovery
   if connection fails instead of guessing. Persistent access
   (`offline_access`) needs explicit consent and a revoke path.
-- A session that fails to stop burns metered minutes: `try/finally`
-  cleanup, read-back confirmation, and loud stop-failure reporting are
-  mandatory, and the phone never bypasses blocks, limits, eligibility,
-  approvals, or 2FA.
+- A session that fails to stop burns metered minutes: resume inside
+  `try/finally`, cleanup on uncertain resume, per-operation timeouts,
+  read-back confirmation accepting only provider-confirmed stopped
+  states (read-back exceptions handled), and loud unconfirmed-stop
+  alerts are mandatory, and the phone never bypasses blocks, limits,
+  eligibility, approvals, or 2FA.
 - There may be no billing/balance tool in the MCP surface; minute usage can
   be approximate and the dashboard is the source of truth.
 - App-only really means app-only: if an API route exists, use it. Phone

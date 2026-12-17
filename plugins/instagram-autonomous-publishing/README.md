@@ -19,8 +19,10 @@ post" when it actually posted twice).
   1. Your own gateway in front of the Meta Graph API (a Worker holding the
      Meta app token server-side), and/or a direct Meta Graph connector.
   2. An Instagram connector/CLI for posts, stories, and profile picture.
-  3. A separate Instagram Messages connector for DMs (its token can be alive
-     even when the Graph app token is dead — treat them as independent).
+  3. A separate Instagram Messages connector for DMs. It is an independent
+     capability: if Graph publishing is blocked, messaging may continue only
+     where it is unrelated, independently authorized, and itself eligible —
+     never as a way to perform the blocked publishing action.
   4. The browser, only for actions a connector genuinely cannot express.
      It must never be used to circumvent a declined permission, access
      block, rate limit, approval card, messaging-eligibility rule, or
@@ -47,9 +49,14 @@ ROUTING
   eligibility, or safety restrictions. If a route says no for one of those
   reasons, stop, record it, and tell me — do not try another route to get
   the same action through. A webhook only notifies; it does not publish.
-- If the Meta app token dies (403 / "API access blocked"), say so once,
-  switch to browser + queues + the Messages connector, and keep working.
-  Do not keep retrying the dead token.
+- If the Meta app token dies (403 / "API access blocked"), STOP the blocked
+  action, alert me once, and wait for the token/access to be re-authorized
+  or fixed. Do not keep retrying the dead token, and never use the browser,
+  a queue worker, the Messages connector, a cloud phone, or any other route
+  to perform that same blocked action. Only unrelated capabilities that are
+  independently authorized and eligible in their own right may continue
+  (for example, reading an inbox through a separate live connector while
+  publishing is stopped); if in doubt, stop and ask.
 
 QUEUES, NOT AD-HOC POSTS
 - Publish through scheduled file queues: post queue, story queue, and
@@ -58,6 +65,11 @@ QUEUES, NOT AD-HOC POSTS
 - Probe a queue with a listing that succeeds when empty (find ... -name
   '*.json'), never a shell glob. Empty queue = silent success.
 - Always enqueue stories through the story queue, never post them directly.
+- If a worker crashes after claiming a job, an abandoned
+  `*.json.claimed-<pid>` file can remain. Recover it by holding and
+  reconciling it against the ledger and live grid (see
+  `recover_abandoned_claims` below) — never blindly rename it back to the
+  queue or republish it, because the crashed run may already have posted.
 - When you create a photo yourself for the account, enqueue it right away;
   I should not have to tell you to post it.
 
@@ -159,8 +171,11 @@ VERIFY, THEN REPORT
 
 4. **Schedule the workers**: post/story/DP queues every few minutes, DM watch
    every minute, trend scout daily, highlight batch weekly. Each worker:
-   probe → take one job → publish → verify live → ledger → move to `done/`;
-   on error/uncertainty → move to `held/` and check the live grid.
+   probe → recover any abandoned `.claimed-*` files by hold-and-reconcile
+   (never republish) → take one job → publish → verify live → ledger →
+   move to `done/`; on error/uncertainty → move to `held/` and check the
+   live grid. On 403/access-blocked, stop that action and alert for
+   re-authorization instead of routing around it.
 5. **Grant schedule-scoped permissions** where your agent platform supports
    them, so routine sends do not need approval cards. Cards themselves are
    system-controlled; a declined or unavailable approval is a stop, not a
@@ -194,9 +209,23 @@ publish(job) -> url; is_live_on_grid(job, url=None) -> url or None (checks
 the live grid by media/caption, and confirms a returned URL is really
 live); ledger_has(job_id) -> url or None; append_ledger(job, url).
 """
-import glob, json, os, shutil, uuid
+import glob, json, os, shutil, time, uuid
 
 QUEUE = "workspace/instagram/post-queue"
+
+class AccessBlocked(Exception):
+    """403 / API-access-blocked / declined permission / rate-limit stop.
+    This is a stop for that action, never a routing problem."""
+
+def on_route_blocked(action, status):
+    """Decision for a blocked route: stop, alert, re-authorize. There is
+    deliberately no fallback parameter — no other route may perform the
+    same blocked action. Only unrelated, independently authorized and
+    eligible capabilities may continue."""
+    return {"action": action, "status": status,
+            "decision": "stop-alert-reauthorize",
+            "fallback_allowed": False,
+            "unrelated_independent_capabilities_may_continue": True}
 
 def claim(job_path):
     """Atomic claim: rename is atomic on one filesystem. The loser of two
@@ -267,10 +296,42 @@ def reconcile_held(is_live_on_grid, ledger_has, append_ledger):
             if not ledger_has(job["job_id"]):
                 append_ledger(job, url)
             finish(held, "done")
+
+def recover_abandoned_claims(is_live_on_grid, ledger_has, append_ledger,
+                             min_age_s=1800, now=None):
+    """Recover *.json.claimed-* files left by a crashed worker.
+
+    Only files older than min_age_s are touched, so a still-running
+    overlapping worker's fresh claim is left alone. Each abandoned claim
+    is reconciled against the ledger/live grid: verified-live jobs are
+    recorded and closed; everything else (including unreadable job files)
+    is moved to held/ for a human decision. This function never publishes
+    and never renames a claim back into the queue — the crashed run may
+    already have posted, so blind republication would duplicate."""
+    now = time.time() if now is None else now
+    recovered = []
+    for claimed in sorted(glob.glob(os.path.join(QUEUE, "*.json.claimed-*"))):
+        if now - os.path.getmtime(claimed) < min_age_s:
+            continue                      # possibly an active worker
+        try:
+            job = json.load(open(claimed))
+            job = ensure_job_id(claimed, job)
+            url = ledger_has(job["job_id"]) or is_live_on_grid(job)
+        except Exception:
+            url = None                    # unreadable: hold, do not guess
+            job = None
+        if url:
+            if job is not None and not ledger_has(job["job_id"]):
+                append_ledger(job, url)
+            recovered.append((finish(claimed, "done"), url))
+        else:
+            recovered.append((finish(claimed, "held"), None))
+    return recovered
 ```
 
-Mock tests (fakes only — never a live account). These cover the two
-reviewed failure modes: publish succeeded but raised, and overlapping runs:
+Mock tests (fakes only — never a live account). These cover the reviewed
+failure modes: publish succeeded but raised, overlapping runs, a 403
+access block with no fallback publication, and abandoned-claim recovery:
 
 ```python
 # test_queue_mocks.py — run with the worker functions above in scope.
@@ -306,6 +367,45 @@ with tempfile.TemporaryDirectory() as d:
 result, ledger, files = run_case(
     lambda job: "https://example.test/p/2/", lambda job, url=None: None)
 assert ledger == {} and "held" in result, (result, ledger)
+
+# 4. Regression: 403 / API access blocked -> stop/alert/re-authorize, and
+#    NO fallback route publishes the same action. The decision function
+#    has no fallback to call, and the queue worker holds the job after
+#    exactly one publish attempt instead of trying another route.
+decision = on_route_blocked("publish-photo", 403)
+assert decision["decision"] == "stop-alert-reauthorize"
+assert decision["fallback_allowed"] is False
+attempts = []
+def blocked_publish(job):
+    attempts.append(job["job_id"])
+    raise AccessBlocked("403 API access blocked")
+result, ledger, files = run_case(blocked_publish,
+                                 lambda job, url=None: None)
+assert attempts == ["job-1"] and ledger == {} and "held" in result
+
+# 5. Abandoned claim after a crash: old .claimed-* file is held and
+#    reconciled, never republished or renamed back into the queue.
+#    A verified-live abandoned claim is recorded and closed instead.
+import time as _time
+with tempfile.TemporaryDirectory() as d:
+    QUEUE = d
+    for name, jid in (("001.json.claimed-111", "job-old-held"),
+                      ("002.json.claimed-222", "job-old-live")):
+        with open(os.path.join(d, name), "w") as f:
+            json.dump({"job_id": jid, "image": "a.png", "caption": "hi"}, f)
+        old = _time.time() - 7200
+        os.utime(os.path.join(d, name), (old, old))
+    ledger = {}
+    live = lambda job, url=None: ("https://example.test/p/3/"
+                                  if job["job_id"] == "job-old-live"
+                                  else None)
+    recovered = recover_abandoned_claims(
+        live, ledger.get,
+        lambda j, u: ledger.__setitem__(j["job_id"], u))
+    assert ledger == {"job-old-live": "https://example.test/p/3/"}
+    assert os.listdir(os.path.join(d, "held")) == ["001.json.claimed-111"]
+    assert os.listdir(os.path.join(d, "done")) == ["002.json.claimed-222"]
+    assert not [f for f in os.listdir(d) if f.endswith(".json")]
 print("mock tests passed")
 ```
 
@@ -373,8 +473,15 @@ advanced, and (if you configured it) one short notification line to the owner.
   that person on record; otherwise use the browser.
 - Tagged song names, highlight creation, and pin-to-profile are app-only.
   Baked-in audio is the API-route substitute for songs.
-- Tokens die. A dead Graph token with a live Messages token is a normal
-  state, not a total outage — design routing for partial failure.
+- Tokens die. A 403 / "API access blocked" result stops the blocked action
+  until access is re-authorized or fixed: alert the owner once, do not
+  retry the dead token, and never perform that same action via the
+  browser, queues, Messages, or a cloud phone. Unrelated capabilities may
+  continue only when independently authorized and eligible in their own
+  right.
+- A worker crash can leave an abandoned `*.json.claimed-*` file. Recover
+  it only by age-gated hold-and-reconcile against the ledger/live grid
+  (`recover_abandoned_claims`); never blindly requeue or republish it.
 - Frequent DM polling can hit rate limits; the adaptive in-run loop is a
   compromise, not a push channel.
 - No exactly-once guarantee: without a platform idempotency key, a crash

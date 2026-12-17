@@ -89,10 +89,16 @@ voice work.
    The gateway checks the caller's Bearer token, looks up the workspace's
    ElevenLabs key from its own secret store, and forwards to
    `api.elevenlabs.io` with the `xi-api-key` header. It must also: reject
-   missing gateway credentials and unknown workspaces, validate
-   voice/model inputs and request size, enforce rate/cost limits, return
-   sanitised errors (never forward upstream error bodies or secrets
-   verbatim), and refuse redirects on credential-carrying requests.
+   missing gateway credentials and unknown workspaces (own-property check,
+   e.g. `Object.hasOwn`, so `constructor` is not a workspace), validate
+   voice/model inputs against allow-lists (including the transcription
+   model), enforce request size with a **bounded body read** — never trust
+   `Content-Length`, which is optional and client-controlled; stream the
+   body and abort over the limit, for JSON and multipart alike — verify
+   the actual multipart file field is a file with an allowed audio type
+   and size before forwarding, enforce rate/cost limits, return sanitised
+   errors (never forward upstream error bodies or secrets verbatim), and
+   refuse redirects on credential-carrying requests.
 3. **Store secrets server-side only.** ElevenLabs keys go in the gateway's
    secret store (for example Worker secrets). The gateway token is a separate
    random secret you generate.
@@ -120,9 +126,16 @@ const WORKSPACES = {
   main: (env) => env.ELEVENLABS_KEY_MAIN,
   alt:  (env) => env.ELEVENLABS_KEY_ALT,
 };
-const MODELS = new Set(["eleven_multilingual_v2"]); // your allow-list
+const MODELS = new Set(["eleven_multilingual_v2"]); // TTS allow-list
+const TRANSCRIBE_MODELS = new Set(["scribe_v1"]);   // transcription allow-list
+const AUDIO_TYPES = new Set([
+  "audio/mpeg", "audio/mp4", "audio/x-m4a", "audio/wav", "audio/x-wav",
+  "audio/ogg", "audio/webm", "audio/flac",
+]);
 const MAX_TEXT = 2000;          // characters per TTS request (cost bound)
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
+const MAX_JSON_BYTES = 64 * 1024;
+const MAX_MULTIPART_BYTES = MAX_AUDIO_BYTES + 64 * 1024; // fields + overhead
 const RATE = { limit: 30, windowMs: 60_000 };   // requests per window
 const hits = new Map();         // per-isolate sketch; use durable store
 
@@ -134,9 +147,29 @@ function rateLimited(now) {
   recent.push(now); hits.set("all", recent);
   return recent.length > RATE.limit;
 }
-async function upstream(path, key, init = {}) {
+async function readBounded(request, limit) {
+  // Content-Length is OPTIONAL and client-controlled: a missing header
+  // must not become 0 and bypass the bound. Read the body as a stream and
+  // abort as soon as it exceeds the limit, whatever the header said.
+  const declared = Number(request.headers.get("Content-Length"));
+  if (Number.isFinite(declared) && declared > limit) return null;
+  if (!request.body) return new Uint8Array(0);
+  const reader = request.body.getReader();
+  const chunks = []; let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) { await reader.cancel(); return null; } // too large
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total); let offset = 0;
+  for (const chunk of chunks) { out.set(chunk, offset); offset += chunk.byteLength; }
+  return out;
+}
+async function upstream(path, key, init = {}, fetchImpl = fetch) {
   // redirect:"manual" — never follow a redirect carrying credentials.
-  const r = await fetch(`https://api.elevenlabs.io${path}`, {
+  const r = await fetchImpl(`https://api.elevenlabs.io${path}`, {
     ...init, redirect: "manual",
     headers: { "xi-api-key": key, ...(init.headers || {}) },
   });
@@ -144,8 +177,7 @@ async function upstream(path, key, init = {}) {
   return r;
 }
 
-export default {
-  async fetch(request, env) {
+export async function handleRequest(request, env, fetchImpl = fetch) {
     if (!env.GATEWAY_TOKEN ||
         request.headers.get("Authorization") !== `Bearer ${env.GATEWAY_TOKEN}`) {
       return fail(401, "unauthorized");       // missing/wrong credentials
@@ -153,7 +185,10 @@ export default {
     if (rateLimited(Date.now())) return fail(429, "rate limit exceeded");
     const url = new URL(request.url);
     const workspace = url.searchParams.get("workspace") || "main";
-    if (!(workspace in WORKSPACES)) return fail(400, "unknown workspace");
+    // Own-property check: "constructor"/"toString" are not workspaces.
+    if (!Object.hasOwn(WORKSPACES, workspace)) {
+      return fail(400, "unknown workspace");
+    }
     const key = WORKSPACES[workspace](env);
     if (!key) return fail(500, "workspace not configured");
 
@@ -164,7 +199,7 @@ export default {
       for (let page = 0; page < 20; page++) {          // bounded pages
         const q = new URLSearchParams({ page_size: "100" });
         if (token) q.set("next_page_token", token);
-        const r = await upstream(`/v2/voices?${q}`, key);
+        const r = await upstream(`/v2/voices?${q}`, key, {}, fetchImpl);
         if (!r || !r.ok) return fail(502, "voice list failed");
         const data = await r.json();
         voices.push(...(data.voices || []));
@@ -175,8 +210,11 @@ export default {
     }
 
     if (url.pathname === "/v1/tts" && request.method === "POST") {
+      const raw = await readBounded(request, MAX_JSON_BYTES);
+      if (raw === null) return fail(413, "json body too large");
       let body;
-      try { body = await request.json(); } catch { return fail(400, "bad json"); }
+      try { body = JSON.parse(new TextDecoder().decode(raw)); }
+      catch { return fail(400, "bad json"); }
       const { voice_id, text, model_id = "eleven_multilingual_v2" } = body;
       if (!/^[A-Za-z0-9_-]{8,64}$/.test(voice_id || "")) {
         return fail(400, "invalid voice_id");
@@ -188,7 +226,7 @@ export default {
       const r = await upstream(`/v1/text-to-speech/${voice_id}`, key, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text, model_id }),
-      });
+      }, fetchImpl);
       if (!r) return fail(502, "upstream redirect refused");
       if (!r.ok) return fail(r.status === 402 ? 402 : 502, "tts failed");
       return new Response(r.body, {
@@ -200,13 +238,36 @@ export default {
       // Implementation task until run live: forward the multipart upload to
       // the current ElevenLabs speech-to-text endpoint; confirm its path
       // and required fields (e.g. model_id) in the official docs first.
-      const len = Number(request.headers.get("Content-Length") || 0);
-      if (len > MAX_AUDIO_BYTES) return fail(413, "audio too large");
-      const form = await request.formData();
-      if (!form.get("file")) return fail(400, "missing audio file");
-      if (!form.get("model_id")) form.set("model_id", "scribe_v1");
+      // Bounded read FIRST: no Content-Length header can bypass the cap.
+      const raw = await readBounded(request, MAX_MULTIPART_BYTES);
+      if (raw === null) return fail(413, "audio too large");
+      let form;
+      try {
+        form = await new Request(request.url, {
+          method: "POST", headers: request.headers, body: raw,
+        }).formData();
+      } catch { return fail(400, "bad multipart body"); }
+      const file = form.get("file");
+      // Verify the ACTUAL multipart field: it must be a file (Blob/File),
+      // non-empty, within the audio bound, and an allowed audio type.
+      // A plain string field named "file" is rejected, never forwarded.
+      if (!(file instanceof Blob)) return fail(400, "missing audio file");
+      if (file.size === 0 || file.size > MAX_AUDIO_BYTES) {
+        return fail(413, "audio too large");
+      }
+      if (!AUDIO_TYPES.has(file.type)) {
+        return fail(415, "unsupported audio type");
+      }
+      const model_id = form.get("model_id") || "scribe_v1";
+      if (typeof model_id !== "string" || !TRANSCRIBE_MODELS.has(model_id)) {
+        return fail(400, "model not allowed");
+      }
+      // Forward only the verified file + allow-listed model, nothing else.
+      const forward = new FormData();
+      forward.set("file", file, file.name || "audio");
+      forward.set("model_id", model_id);
       const r = await upstream("/v1/speech-to-text", key,
-                               { method: "POST", body: form });
+                               { method: "POST", body: forward }, fetchImpl);
       if (!r) return fail(502, "upstream redirect refused");
       if (!r.ok) return fail(502, "transcription failed");
       const data = await r.json();
@@ -215,8 +276,9 @@ export default {
     }
 
     return fail(404, "not found");
-  },
-};
+}
+
+export default { fetch: handleRequest };
 ```
 
 Agent-side helper sketch (Python; token comes from the vault surrogate, never
@@ -230,6 +292,9 @@ command the prompt promises:
 import json, mimetypes, os, sys, urllib.request, uuid
 
 HOST = "your-gateway.example.workers.dev"
+MAX_AUDIO_BYTES = 25 * 1024 * 1024   # mirror the gateway bound client-side
+AUDIO_TYPES = {"audio/mpeg", "audio/mp4", "audio/x-m4a", "audio/wav",
+               "audio/x-wav", "audio/ogg", "audio/webm", "audio/flac"}
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args):
@@ -242,8 +307,14 @@ def build_multipart(fields, file_field, file_path):
         body += (f"--{boundary}\r\nContent-Disposition: form-data; "
                  f'name="{name}"\r\n\r\n{value}\r\n').encode()
     ctype = mimetypes.guess_type(file_path)[0] or "application/octet-stream"
+    if file_field == "file" and ctype not in AUDIO_TYPES:
+        raise ValueError(f"unsupported audio type: {ctype}")
+    if os.path.getsize(file_path) > MAX_AUDIO_BYTES:
+        raise ValueError("audio file too large")   # fail before uploading
     with open(file_path, "rb") as f:
-        data = f.read()
+        data = f.read(MAX_AUDIO_BYTES + 1)        # bounded read, re-check
+    if len(data) > MAX_AUDIO_BYTES:
+        raise ValueError("audio file too large")
     body += (f"--{boundary}\r\nContent-Disposition: form-data; "
              f'name="{file_field}"; filename="{os.path.basename(file_path)}"'
              f"\r\nContent-Type: {ctype}\r\n\r\n").encode() + data
@@ -291,6 +362,16 @@ with tempfile.NamedTemporaryFile(suffix=".ogg", delete=False) as f:
 body, ctype = build_multipart({"workspace": "main"}, "file", path)
 assert b"fake-audio" in body and b'name="file"' in body
 assert ctype.startswith("multipart/form-data; boundary=")
+# Client-side bound mirrors the gateway: oversized audio fails locally.
+saved = MAX_AUDIO_BYTES
+MAX_AUDIO_BYTES = 4
+try:
+    build_multipart({"workspace": "main"}, "file", path)
+    raise AssertionError("oversized audio must be rejected")
+except ValueError:
+    pass
+finally:
+    MAX_AUDIO_BYTES = saved
 os.unlink(path)
 try:
     NoRedirect().redirect_request(None, None, 302, "Found", {}, "https://x.test/")
@@ -300,11 +381,102 @@ except RuntimeError:
 print("mock tests passed")
 ```
 
-Gateway-side behaviours to test with a mocked upstream before deploying:
-missing/wrong gateway token → 401; unknown workspace → 400; oversized
-text/audio → 400/413; upstream 3xx → 502 with no credential forwarded;
-upstream error body never appears in the gateway response; `/v2/voices`
-pagination follows `next_page_token` until `has_more` is false.
+Gateway-side regression tests with a mocked upstream (no network, no
+credits). The key cases: an oversized upload with **no Content-Length
+header** and a non-file multipart field must both be rejected with **zero
+upstream requests**:
+
+```js
+// test_gateway_mocks.mjs — gateway code above saved as ./gateway.mjs;
+// handleRequest takes an injectable fetch so upstream can be counted.
+import { handleRequest } from "./gateway.mjs";
+import assert from "node:assert";
+
+const env = { GATEWAY_TOKEN: "test-token", ELEVENLABS_KEY_MAIN: "test-key" };
+let upstreamCalls = 0;
+const fakeFetch = async () => {
+  upstreamCalls++;
+  return Response.json({ text: "hello", language_code: "en" });
+};
+const auth = { Authorization: "Bearer test-token" };
+
+// 1. Oversized upload, NO Content-Length: streamed body over the bound
+//    must abort with 413 before any upstream request. (A missing header
+//    previously became 0 and bypassed the 25 MiB check.)
+{
+  const chunk = new Uint8Array(1024 * 1024).fill(65);
+  const stream = new ReadableStream({
+    start(controller) {
+      for (let i = 0; i < 30; i++) controller.enqueue(chunk); // ~30 MiB
+      controller.close();
+    },
+  });
+  const req = new Request(
+    "https://your-gateway.example.workers.dev/v1/transcribe", {
+      method: "POST", duplex: "half", body: stream,
+      headers: { ...auth,
+                 "Content-Type": "multipart/form-data; boundary=x" },
+    });
+  assert.equal(req.headers.get("Content-Length"), null);
+  const res = await handleRequest(req, env, fakeFetch);
+  assert.equal(res.status, 413);
+  assert.equal(upstreamCalls, 0);            // nothing forwarded
+}
+
+// 2. Non-file multipart field named "file": rejected, zero upstream.
+{
+  const form = new FormData();
+  form.set("file", "not-a-file");            // plain string, not a Blob
+  form.set("model_id", "scribe_v1");
+  const req = new Request(
+    "https://your-gateway.example.workers.dev/v1/transcribe",
+    { method: "POST", headers: auth, body: form });
+  const res = await handleRequest(req, env, fakeFetch);
+  assert.equal(res.status, 400);
+  assert.equal(upstreamCalls, 0);
+}
+
+// 3. Wrong audio type, disallowed transcription model, prototype-polluting
+//    workspace name, and oversized JSON: all rejected, zero upstream.
+{
+  const badType = new FormData();
+  badType.set("file", new Blob(["x"], { type: "text/plain" }), "x.txt");
+  let res = await handleRequest(new Request(
+    "https://your-gateway.example.workers.dev/v1/transcribe",
+    { method: "POST", headers: auth, body: badType }), env, fakeFetch);
+  assert.equal(res.status, 415);
+
+  const badModel = new FormData();
+  badModel.set("file", new Blob(["x"], { type: "audio/ogg" }), "x.ogg");
+  badModel.set("model_id", "not-allow-listed");
+  res = await handleRequest(new Request(
+    "https://your-gateway.example.workers.dev/v1/transcribe",
+    { method: "POST", headers: auth, body: badModel }), env, fakeFetch);
+  assert.equal(res.status, 400);
+
+  res = await handleRequest(new Request(
+    "https://your-gateway.example.workers.dev/v1/voices?workspace=constructor",
+    { headers: auth }), env, fakeFetch);
+  assert.equal(res.status, 400);             // Object.hasOwn, not `in`
+
+  res = await handleRequest(new Request(
+    "https://your-gateway.example.workers.dev/v1/tts", {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ voice_id: "YOUR_VOICE_ID",
+                             text: "x".repeat(200_000) }),
+    }), env, fakeFetch);
+  assert.equal(res.status, 413);             // oversized JSON bounded too
+  assert.equal(upstreamCalls, 0);
+}
+console.log("gateway mock tests passed");
+```
+
+Also test before deploying: missing/wrong gateway token → 401; unknown
+workspace → 400; oversized text → 400; upstream 3xx → 502 with no
+credential forwarded; upstream error body never appears in the gateway
+response; `/v2/voices` pagination follows `next_page_token` until
+`has_more` is false.
 
 ## Permissions, external services, side effects, expected costs
 

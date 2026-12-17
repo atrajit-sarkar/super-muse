@@ -58,20 +58,31 @@ CAPTURE THE CONNECTION
   that record. Treat saved chat IDs/names as personal data: store the
   minimum, restrict state-file access, keep it out of public repos, and
   delete records for people who opt out or after your retention period.
-- VALIDATE BEFORE EVERY ACTION: the update's business_connection_id must
-  match the saved connection, the connection must still be enabled, and
-  the specific right for the action (can_reply, can_read_messages,
-  can_manage_stories, delete rights) must be granted. A mismatched,
-  disabled, or under-privileged connection means stop and alert the
-  owner — never act on an unvalidated connection.
+- VALIDATE BEFORE EVERY ACTION: for an incoming message, the ID nested at
+  update["business_message"]["business_connection_id"] must be present and
+  exactly match the saved connection — there is no top-level
+  business_connection_id on the update, and falling back to the saved ID
+  would defeat mismatch detection. The connection must still be enabled,
+  and the specific rights for the action must be granted: check
+  can_read_messages before readBusinessMessage as well as can_reply before
+  replying (can_manage_stories for stories, delete rights for deletes).
+  Owner-initiated actions with no incoming update (for example posting a
+  story) validate the saved connection separately. A missing/mismatched
+  ID, disabled, or under-privileged connection means stop and alert the
+  owner — never act on an unvalidated connection. Skip outgoing/self
+  echoes (is_outgoing, or sender = the account owner) with no side
+  effects. Official references: https://core.telegram.org/bots/api#update
+  and https://core.telegram.org/bots/api#message
 - can_reply is limited: replies are only possible in eligible private
   chats where the person sent an inbound message within the last 24
   hours. Outside that window (or in groups/channels, or after opt-out),
   do not reply through the connection and do not route around the limit.
   Disclose automated replies appropriately and honour opt-out at once.
 - Private messages/voice notes go to external transcription/voice
-  processors only with appropriate consent; say which processor is used
-  when it is not obvious.
+  processors only with appropriate consent, enforced in code (a consent
+  check that defaults to "no"), not just a comment; say which processor
+  is used when it is not obvious. Without consent, do not transcribe —
+  acknowledge/escalate instead.
 
 REPLY FLOW — seen, typing, then reply
 - Mark EVERY incoming business message as read first, for every type:
@@ -171,15 +182,52 @@ file sends). Validation and type dispatch are the point:
 ```python
 import json, time
 
-def validate_connection(update, conn, required_right):
-    """Refuse to act on a mismatched/disabled/under-privileged connection."""
-    bcid = update.get("business_connection_id") or conn.get("id")
-    if bcid != conn.get("id"):
-        raise PermissionError("business_connection_id mismatch — not acting")
+# Official shapes: an Update carries business_message (a Message), and the
+# connection ID is nested on that Message — there is no top-level
+# business_connection_id on the update.
+# https://core.telegram.org/bots/api#update
+# https://core.telegram.org/bots/api#message
+
+def _check_enabled_and_rights(conn, required_rights):
     if not conn.get("is_enabled"):
         raise PermissionError("business connection disabled — not acting")
-    if not conn.get("rights", {}).get(required_right):
-        raise PermissionError(f"missing right: {required_right}")
+    rights = conn.get("rights", {})
+    for right in required_rights:
+        if not rights.get(right):
+            raise PermissionError(f"missing right: {right}")
+
+def validate_connection(update, conn, required_right):
+    """Validate an INCOMING business message. The nested
+    update["business_message"]["business_connection_id"] must be present
+    and exactly match the saved connection. Never fall back to the saved
+    ID: that would silently defeat mismatch detection. required_right may
+    be one right or a tuple of rights (e.g. can_read_messages + can_reply).
+    Raises before any side effect on missing/mismatch/disabled/no-right."""
+    msg = update.get("business_message") if isinstance(update, dict) else None
+    if not isinstance(msg, dict):
+        raise PermissionError("no business_message in update — not acting")
+    bcid = msg.get("business_connection_id")
+    if not bcid:
+        raise PermissionError("missing nested business_connection_id — "
+                              "not acting")
+    if bcid != conn.get("id"):
+        raise PermissionError("business_connection_id mismatch — not acting")
+    rights = (required_right,) if isinstance(required_right, str) \
+        else tuple(required_right)
+    _check_enabled_and_rights(conn, rights)
+    return bcid
+
+def validate_owner_connection(conn, required_right):
+    """Validate an OWNER-INITIATED action with no incoming update (for
+    example posting a story). This is the only path that uses the saved
+    connection ID, and it is kept separate from incoming-message
+    validation above."""
+    bcid = conn.get("id")
+    if not bcid:
+        raise PermissionError("no saved business connection — not acting")
+    rights = (required_right,) if isinstance(required_right, str) \
+        else tuple(required_right)
+    _check_enabled_and_rights(conn, rights)
     return bcid
 
 def eligible_to_reply(msg, now=None):
@@ -197,25 +245,44 @@ def message_kind(msg):
     return "other"
 
 def handle_business_message(update, conn, transcribe, compose_reply,
-                            opted_out=lambda chat_id: False):
+                            opted_out=lambda chat_id: False,
+                            transcription_consent=lambda chat_id, msg: False):
+    """transcription_consent defaults to False: external transcription is
+    gated in code, so a voice note is only sent to a processor when the
+    caller supplies a consent check that returns True for this sender."""
     msg = update["business_message"]
     chat_id, message_id = msg["chat"]["id"], msg["message_id"]
-    bcid = validate_connection(update, conn, "can_reply")
+    # Validate first, including can_read_messages (needed for the read
+    # receipt) in addition to can_reply. Any failure raises with zero
+    # side effects: no read receipt, no transcription, no reply.
+    bcid = validate_connection(update, conn,
+                               ("can_read_messages", "can_reply"))
+    # Skip outgoing/self echoes: answering one loops with nobody there.
+    sender_id = (msg.get("from") or {}).get("id")
+    if msg.get("is_outgoing") or (sender_id is not None and
+                                  sender_id in (conn.get("owner_id"),
+                                                conn.get("user_id"))):
+        return "skipped-outgoing-or-self-echo"
     if opted_out(chat_id) or not eligible_to_reply(msg):
         return "not-eligible-or-opted-out"   # stop; no alternate route
 
-    # 1. Seen first — every type, voice before transcription.
+    # 1. Seen first — every type, voice before transcription. The
+    #    can_read_messages right was checked above, before this call.
     call("readBusinessMessage", {
         "business_connection_id": bcid,
         "chat_id": chat_id, "message_id": message_id})
 
     # 2. Understand it, dispatched by actual type. Only voice/audio is
-    #    transcribed; other types use their caption or a plain note.
+    #    transcribed, and only with consent for external processing.
     kind = message_kind(msg)
     if kind == "text":
         text = msg["text"]
     elif kind in ("voice", "audio"):
-        text = transcribe(msg)           # consent for external processing
+        if transcription_consent(chat_id, msg):
+            text = transcribe(msg)
+        else:
+            text = ("[voice message; external transcription consent "
+                    "not granted — acknowledge or escalate to owner]")
     elif msg.get("caption"):
         text = msg["caption"]
     else:
@@ -246,7 +313,9 @@ def post_story_photo(conn, photo_path, active_period=86400):
     https://core.telegram.org/bots/api#poststory
     https://core.telegram.org/bots/api#businessbotrights
     """
-    bcid = validate_connection({}, conn, "can_manage_stories")
+    # Owner-initiated: no incoming update, so validate the saved
+    # connection separately — never via the incoming-message path.
+    bcid = validate_owner_connection(conn, "can_manage_stories")
     fields = {
         "business_connection_id": bcid,
         "content": json.dumps(
@@ -281,25 +350,91 @@ State files (no secrets in either; restrict access, minimise, expire):
 Mock tests (fakes only):
 
 ```python
-# test_business_mocks.py — with the functions above in scope and a fake
-# call() recording its arguments; transcribe must NOT run for a sticker.
+# test_business_mocks.py — functions above in scope; fake call() records
+# every API call so refused inputs can assert ZERO side effects.
 import time
-conn = {"id": "bc-1", "is_enabled": True,
-        "rights": {"can_reply": True, "can_manage_stories": True}}
-base = {"chat": {"id": 1, "type": "private"}, "message_id": 7,
-        "date": int(time.time())}
+calls, transcribed, composed = [], [], []
+def call(method, params):
+    calls.append((method, params))
+def fake_transcribe(msg):
+    transcribed.append(msg); return "transcribed words"
+def fake_compose(text, msg):
+    composed.append(text); return "reply: " + text
 
-# Wrong connection id: refused before any API call.
-try:
-    validate_connection({"business_connection_id": "other"}, conn, "can_reply")
-    raise AssertionError("should have refused")
-except PermissionError:
-    pass
+conn = {"id": "bc-1", "is_enabled": True, "owner_id": 4242,
+        "rights": {"can_reply": True, "can_read_messages": True,
+                   "can_manage_stories": True}}
+def update_with(msg_overrides=None, bcid="bc-1"):
+    msg = {"chat": {"id": 1, "type": "private"}, "message_id": 7,
+           "date": int(time.time()), "from": {"id": 999},
+           "text": "hello"}
+    if bcid is not None:
+        msg["business_connection_id"] = bcid   # nested, as Telegram sends
+    msg.update(msg_overrides or {})
+    return {"update_id": 1, "business_message": msg}
+
+def assert_refused(update, connection):
+    calls.clear(); transcribed.clear(); composed.clear()
+    try:
+        handle_business_message(update, connection,
+                                fake_transcribe, fake_compose)
+        raise AssertionError("should have refused")
+    except PermissionError:
+        pass
+    assert calls == [] and transcribed == [] and composed == [], \
+        (calls, transcribed, composed)          # zero side effects
+
+# Real-shaped nested mismatch: refused before any API call.
+assert_refused(update_with(bcid="other-connection"), conn)
+# Missing nested ID: refused — no fallback to the saved connection ID.
+assert_refused(update_with(bcid=None), conn)
+# Top-level ID only (wrong shape): still refused.
+wrong_shape = update_with(bcid=None)
+wrong_shape["business_connection_id"] = "bc-1"
+assert_refused(wrong_shape, conn)
+# Missing can_read_messages: refused before readBusinessMessage.
+no_read = {**conn, "rights": {"can_reply": True,
+                              "can_manage_stories": True}}
+assert_refused(update_with(), no_read)
+# Missing can_reply: refused too.
+no_reply = {**conn, "rights": {"can_read_messages": True,
+                               "can_manage_stories": True}}
+assert_refused(update_with(), no_reply)
+
+# Outgoing/self echo: skipped with zero side effects.
+calls.clear(); transcribed.clear(); composed.clear()
+assert handle_business_message(update_with({"is_outgoing": True}), conn,
+                               fake_transcribe, fake_compose) == \
+    "skipped-outgoing-or-self-echo"
+assert handle_business_message(update_with({"from": {"id": 4242}}), conn,
+                               fake_transcribe, fake_compose) == \
+    "skipped-outgoing-or-self-echo"
+assert calls == [] and transcribed == [] and composed == []
+
+# Voice note WITHOUT transcription consent: seen + reply happen, but the
+# external transcriber is never called (consent gate is code, not comment).
+calls.clear(); transcribed.clear(); composed.clear()
+voice = update_with({"voice": {"file_id": "YOUR_FILE_ID"}})
+del voice["business_message"]["text"]
+assert handle_business_message(voice, conn, fake_transcribe,
+                               fake_compose) == "replied"
+assert transcribed == [] and "consent" in composed[0]
+assert [m for m, _ in calls] == ["readBusinessMessage",
+                                 "sendChatAction", "sendMessage"]
+# With consent granted for this sender, transcription does run.
+calls.clear(); transcribed.clear(); composed.clear()
+assert handle_business_message(
+    voice, conn, fake_transcribe, fake_compose,
+    transcription_consent=lambda chat_id, msg: True) == "replied"
+assert len(transcribed) == 1
 
 # Sticker is dispatched as sticker, never transcribed.
-assert message_kind({**base, "sticker": {}}) == "sticker"
+assert message_kind({"sticker": {}}) == "sticker"
+# Owner-initiated story validation is separate from incoming validation.
+assert validate_owner_connection(conn, "can_manage_stories") == "bc-1"
 
 # Inbound message older than 24h, or a group chat: not eligible to reply.
+base = update_with()["business_message"]
 assert not eligible_to_reply({**base, "date": int(time.time()) - 25 * 3600})
 assert not eligible_to_reply({**base, "chat": {"id": 1, "type": "group"}})
 print("mock tests passed")
@@ -337,10 +472,17 @@ to the account's story-privacy setting; job moved to done only after the
   widen it, and inheritance from the account setting is an observation to
   re-check, not a guarantee.
 - `can_reply` only covers eligible private chats with an inbound message
-  in the last 24 hours; validate connection id, enabled state, and the
-  specific right before every action (official references:
+  in the last 24 hours. For incoming messages, require the nested
+  `update["business_message"]["business_connection_id"]` to be present and
+  exactly match (no fallback to the saved ID), check enabled state,
+  `can_read_messages` before `readBusinessMessage` and `can_reply` before
+  replying, skip outgoing/self echoes, and gate external transcription on
+  consent in code. Owner-initiated story posting validates the saved
+  connection separately. Official references:
+  https://core.telegram.org/bots/api#update,
+  https://core.telegram.org/bots/api#message,
   https://core.telegram.org/bots/api#poststory and
-  https://core.telegram.org/bots/api#businessbotrights).
+  https://core.telegram.org/bots/api#businessbotrights.
 - The bot can only message chats it has saved from incoming business
   messages (or otherwise legitimately knows).
 - MTProto session tokens must never live in an agent vault/chat/files. The
