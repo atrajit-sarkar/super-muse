@@ -27,10 +27,15 @@ Least privilege is the default throughout this plug-in:
    scope, verified in your runtime before use (see below). A broad
    classic PAT is **not** the default and is never created just to
    accept an invitation or to read a permission back.
+4. **Optional full repository-access PAT (Muse AI and other agents)**:
+   opt in to a classic PAT with `repo` only when a named repository task
+   needs it. See [Optional full repository-access PAT setup](#optional-full-repository-access-pat-setup).
+   The safer routes above remain the defaults.
 
 Placeholders only in this document: the agent account is
-`agent-account`, the target repository is `owner/project`, and the vault
-entry is `YOUR_GITHUB_PAT`. Substitute your own values locally; never
+`agent-account`, the target repository is `owner/project`, and the invitation vault
+entry is `YOUR_GITHUB_PAT`; the separate repository PAT entry is
+`YOUR_GITHUB_REPO_PAT`. Substitute your own values locally; never
 commit real handles, repository names, IDs, or token values to a public
 copy of this file.
 
@@ -39,8 +44,8 @@ copy of this file.
 - An agent runtime that supports OAuth-connected GitHub access (a GitHub
   MCP connector and/or a GitHub App installation flow). A secure
   credential vault / custom-connector mechanism (API key sent as a
-  Bearer header to `api.github.com` only) is needed only if you choose
-  the optional automated invitation-acceptance route.
+  Bearer header to `api.github.com` only) is needed if you choose either the
+  automated invitation-acceptance or optional full repository PAT route.
 - A human owner willing to create and control the agent's GitHub account
   (email, password, and 2FA stay with the human; the agent never sees or
   types them).
@@ -182,6 +187,32 @@ ROUTE 2 — INVITATION ACCEPTANCE (only if explicitly invited)
   explicitly approve keeping it for a named recurring need with a short
   expiry and a review date.
 
+ROUTE 3 — OPTIONAL FULL REPOSITORY ACCESS VIA CLASSIC PAT (MUSE AI)
+- Use only if I explicitly approve this route, the repository work,
+  allowed repositories, scopes and expiry. Prefer the GitHub App or a
+  fine-grained PAT when it can support the task.
+- I create an expiring classic PAT on YOUR dedicated agent account
+  with "repo" for public/private repository work, and "workflow" only
+  if I separately approve changes to Actions workflow files. Never
+  select all scopes or use my personal account.
+- I register it via the secure vault/connector submission flow;
+  inject Bearer authorization only at the transport boundary for
+  api.github.com. Never expose the token to chat, code, logs, files,
+  command arguments, arbitrary URLs or other processors.
+- Verify GET /user returns the expected agent login; read the exact
+  approved repository's metadata and permissions before acting. A
+  classic repo token spans all repositories the account can access;
+  restrict the account's memberships and enforce an operation and
+  repository allow-list in the runtime. A token does not grant new
+  collaborator rights or override branch protection.
+- For approved branch/file edits, issues, comments, PRs and reviews,
+  use only the corresponding repository-specific operations. Never
+  push directly to protected main, force-push, merge without maintainer
+  approval, delete repositories, change access, secrets or rules.
+- On 401/403 stop; never silently broaden scope. Reconcile uncertain
+  writes before retrying. Revoke when the authorized work/period ends;
+  any renewal requires a separate approval and a new expiry.
+
 SECURITY AND DISCIPLINE
 - Least scope by default: selected-repository app installation for
   repository work, fork + pull request for upstream contributions, and
@@ -295,6 +326,106 @@ requires it, with the exact reason recorded, explicit owner approval
 naming the scope and task, a short expiry, and revocation immediately
 after the task. It is never the default for invitation acceptance and
 never justified by permission read-back alone.
+
+## Optional full repository-access PAT setup
+
+For Muse AI or another dedicated agent account, this recipe restores the
+classic PAT route for broad repository operations when a selected-repo
+GitHub App or fine-grained token cannot meet an explicitly approved need.
+It is **optional**; it is not the default for repository work or
+invitation acceptance.
+
+### Scope selection
+
+| Classic scope | When to use |
+| --- | --- |
+| `repo` | Broad repository access, including public/private code, branches, issues, PRs, reviews and related repository operations, within the account's existing rights. |
+| `workflow` | Add only with separate approval to add or update Actions workflow files. |
+| `public_repo` | Narrower alternative if only public repository work is needed; do not select it alongside the broader `repo` scope. |
+| `repo:invite` | Separate invitation-only route above; no code access needed. |
+
+Do not select every scope. Organization/account administration, repository
+deletion, packages and unrelated privileges are outside this recipe.
+A classic `repo` PAT is not restricted to a single selected repository:
+it may reach every repository the account can access, subject to
+organization policy. Runtime allow-lists are not a restriction on a
+leaked token. Use a dedicated account with minimal memberships; prefer a
+fine-grained PAT limited to selected repositories when supported and
+a GitHub App for long-lived integrations. A PAT cannot grant additional
+collaborator rights or bypass branch protection, rulesets or required
+reviews.
+
+### Set up the Muse AI connector
+
+1. Sign in as the dedicated Muse AI/agent GitHub account, not the owner's
+   personal account. Enable 2FA and grant only required repository access.
+2. Navigate to **Settings → Developer settings → Personal access tokens →
+   Tokens (classic) → Generate new token (classic)**:
+   <https://github.com/settings/tokens/new>.
+3. Record why the broad scope is needed and get explicit approval of
+   the scope, repositories, tasks and expiry. Name the token for that
+   job, select a short expiry (e.g. seven days for one-off work; up to
+   30 days for an explicitly approved recurring period), select `repo`,
+   and optionally `workflow` for separately approved workflow edits.
+   Honour organization SSO and token restrictions.
+4. Generate the token and submit it through the runtime's secure
+   credential registration flow. If Muse AI does not offer a secure
+   vault and transport-level injection, stop. This is illustrative
+   connector metadata, not a guaranteed Muse AI configuration format:
+
+```json
+{
+  "provider": "github-full-repository-pat",
+  "auth_scheme": "api_key",
+  "placement": "bearer_header",
+  "api_hosts": ["api.github.com"]
+}
+```
+
+   Use a separate vault entry, `YOUR_GITHUB_REPO_PAT`. The runtime injects
+   the token only into the Authorization Bearer header for the exact HTTPS
+   API host; refuse redirects. Never paste the value into chat, source,
+   prompts, persistent config, URLs, logs or shell arguments. If native
+   Git-over-HTTPS is needed, configure a secure Git credential helper
+   separately; never put the PAT into a Git remote URL.
+5. Verify read-first: `GET /user` must identify the intended agent;
+   `GET /repos/owner/project` must identify the exact approved repository
+   and expected account permissions. Successful reads do not establish
+   write access. Verify the first explicitly approved write on a test
+   branch before relying on it.
+6. Register repository-specific operations with an exact host, method,
+   route, repository, and parameter allow-list, not an unrestricted
+   authenticated request tool. Examples:
+
+| Operation | GitHub REST route |
+| --- | --- |
+| Read repository/branch | `GET /repos/owner/project`, `GET /repos/owner/project/branches/{branch}` |
+| Read a file | `GET /repos/owner/project/contents/{path}` |
+| Create a branch from verified SHA | `POST /repos/owner/project/git/refs` |
+| Create/update a file on approved branch | `PUT /repos/owner/project/contents/{path}` (include current blob SHA for updates) |
+| Create issues/comments | `POST /repos/owner/project/issues`, `POST /repos/owner/project/issues/{number}/comments` |
+| Open PRs/review PRs | `POST /repos/owner/project/pulls`, `POST /repos/owner/project/pulls/{number}/reviews` |
+
+   Validate placeholders and use GitHub's documented request shapes.
+   Require owner approval for the exact repository, action and branch
+   or PR, including base/head for a new PR. Keep merge decisions with
+   the maintainer, respect required reviews, and forbid direct protected
+   branch pushes, force-pushes, destructive operations, collaboration
+   changes, secrets or security settings in this connector.
+   Invitation acceptance stays on the separate approved route above.
+7. Log only action, repository, status and commit/PR reference, never
+   Authorization headers or raw private responses. Stop on 401/403;
+   reconcile uncertain writes before retrying. Revoke in GitHub token
+   settings and disable the connector when the task or approved period
+   ends. Renew only with explicit approval and a fresh expiry.
+
+**Evidence status:** this optional recipe is documented, not independently
+live-verified on Muse AI; the historical classic-`repo` invitation test
+below establishes only that acceptance flow, not all repository operations.
+
+References: [PAT management](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens),
+[classic scopes](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps),
+and [GitHub REST API](https://docs.github.com/en/rest).
 
 ## Sanitised example code
 
@@ -838,7 +969,9 @@ print("mock regressions passed")
   `repo:invite` scope on the agent account. Fork + pull request needs
   no upstream collaborator permission. A broader classic scope appears
   only through the exception gate above (exact reason, explicit owner
-  approval, short expiry, revoke after the task).
+  approval, short expiry, revoke after the task). The optional full
+  repository-access route uses classic `repo` with `workflow` only for
+  separately approved workflow edits, using a dedicated agent account.
 - **External services:** GitHub only (web, REST API at `api.github.com`,
   and the GitHub MCP/App integration). No other processor sees the token
   if the vault design is followed.
@@ -920,8 +1053,9 @@ GitHub Apps, and not a claim that it worked.
 - Any broader classic scope is broad by design: it reaches far beyond
   invitation acceptance. That is why it is exception-gated (exact
   reason, explicit owner approval, short expiry, revoke after the task)
-  and never the default, never kept standing, and never created for
-  permission read-back alone.
+  and never the default, never kept indefinitely, and never created for
+  permission read-back alone. Any renewal for recurring repository work
+  requires explicit approval and a fresh expiry.
 - The agent account is still a real account under GitHub's terms: the
   human owner is responsible for what it does, for keeping its email,
   password, and 2FA secure, and for not using it to evade bans, rate
@@ -953,6 +1087,9 @@ Evidence status, labelled precisely:
   scope as the automated-acceptance credential, and App-authenticated
   forking in configurations whose installations/permissions support it.
   Verify both in your runtime before relying on them.
+- **Documented, not live-verified:** the optional full repository-access
+  PAT setup for Muse AI; the historic test covers invitation acceptance
+  only, not all repository operations.
 - **Mock-verified only:** the hardened helper and its regressions in
   this file (fake transport; no network, no token, no real invitation).
   The helper is a sanitised generalisation with illustrative vault
