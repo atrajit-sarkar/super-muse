@@ -13,9 +13,9 @@ removed. Placeholders only: `YOUR_API_KEY`, `YOUR_BOT_TOKEN`,
 | --- | --- | --- |
 | [elevenlabs-voice-gateway](elevenlabs-voice-gateway/README.md) | Voice notes + transcription via ElevenLabs | Personal gateway holds the ElevenLabs key(s); agent holds one gateway token; voice-first talking reels |
 | [photo-generation-agent](photo-generation-agent/README.md) | Endless photos of the same fictional character | OpenAI Images edits + fixed reference face + varied expression/mood/head angle every time |
-| [video-generation-pipeline](video-generation-pipeline/README.md) | Generated video, three routes | Pull-based Drive-folder service, Google Flow via browser, renderer job-queue gateway; exact-voice lip sync |
+| [video-generation-pipeline](video-generation-pipeline/README.md) | Generated video, three routes | Pull-based Drive-folder service, Google Flow via browser, renderer job-queue gateway; audio-conditioned talking reels |
 | [instagram-autonomous-publishing](instagram-autonomous-publishing/README.md) | Run a creator Instagram account autonomously | Scheduled post/story/DP queues, DM watch, duplicate ledger, error ≠ not published, highlights via cloud phone |
-| [telegram-multi-bot-personas](telegram-multi-bot-personas/README.md) | Several distinct character personas on Telegram | One bot + one connector per persona; unquoted-surrogate fix for the 404 bug; never repeat a sister's line |
+| [telegram-multi-bot-personas](telegram-multi-bot-personas/README.md) | Several distinct character personas on Telegram | One bot + one connector per persona; unquoted-surrogate fix for the 404 bug; never repeat another persona's line |
 | [telegram-business-automation](telegram-business-automation/README.md) | Reply as a real Telegram account | Chat Automation business connection, seen-first then typing then reply, `postStory`, no MTProto session in a vault |
 | [mobilerun-cloud-phone](mobilerun-cloud-phone/README.md) | A cloud Android phone for app-only tasks | Mobilerun MCP by OAuth login-and-approve, persistent device, batched weekly sessions, stop immediately |
 
@@ -45,6 +45,69 @@ removed. Placeholders only: `YOUR_API_KEY`, `YOUR_BOT_TOKEN`,
 7. **Adapt, then mark what you changed as untested** until you have run it.
    Endpoint names and platform rules change; re-check provider docs and
    discovery documents instead of guessing.
+8. **Start in dry-run / manual-approval mode** for anything public, paid,
+   or sensitive: show the exact post, message, recipient, and estimated
+   cost, and only enable autonomy after harmless reads and one approved
+   end-to-end run succeed. Keep a kill switch (disable the schedule) and
+   an opt-out list that every worker checks before sending.
+
+## Evidence, labelling, and official references
+
+- **Author-reported production experience** (the setups these recipes were
+  generalised from, running in December 2026) is *not* the same as the
+  **submitted example code being live-verified as written**. Sanitising and
+  generalising code changes it. Each plug-in therefore labels what was
+  verified live, what is a skeleton or implementation task, and the date of
+  the mock/dry-run checks added on 2026-12-17.
+- Treat every code block as a **skeleton to adapt**, not a turnkey plug-in,
+  unless its plug-in says otherwise. Re-check the official API references
+  linked in each plug-in before relying on endpoint names, fields, limits,
+  or eligibility rules — platforms change them without notice.
+- No recipe promises exactly-once delivery. Messaging and publishing APIs
+  generally offer no idempotency key for these operations, so the patterns
+  here aim for at-least-once handling plus deduplication, held/uncertain
+  states, and reconciliation before any retry.
+
+## Privacy, consent, disclosure, and opt-out (applies to every plug-in)
+
+- **Minimise stored personal data.** Chat IDs, names, usernames, message
+  text, transcripts, and logs are personal data. Store only what a worker
+  needs (prefer IDs over names, hashes over full text where possible),
+  keep state files out of public repos, restrict file permissions to the
+  agent account, and set a retention period with actual deletion — for
+  example, prune handled-message logs and prompt logs after 30 days unless
+  the owner explicitly keeps them.
+- **Consent before external processing.** Do not send private messages,
+  voice recordings, photos of people, or reference identities to a
+  third-party processor (transcription, voice, image, or video service)
+  without the sender's / subject's appropriate consent and a lawful basis.
+  Tell people which processor receives their data when that is not obvious.
+- **Disclose automation.** Automated replies and fictional personas must be
+  disclosed appropriately (profile/bot description, first-message notice,
+  or platform label where available) so nobody is misled into thinking a
+  human, or a real person, is speaking.
+- **Opt-out is a hard stop.** If a person asks not to be contacted, or a
+  chat is ineligible (platform window, block, declined permission), record
+  the opt-out and do not message them again through another route.
+- **Fallbacks never circumvent restrictions.** A browser or cloud phone is
+  for actions an API cannot express, never for bypassing declined
+  permissions, access blocks, rate limits, approval cards, messaging
+  eligibility windows, or safety restrictions.
+- **Dry-run and manual approval** for sensitive, paid, or public actions
+  until the owner has seen correct behaviour; log approvals and outcomes.
+
+## Testing these recipes (mock / dry-run)
+
+Each plug-in ends with short mock tests (added 2026-12-17) covering its
+riskiest failure: failure-after-publish, overlapping workers, permission /
+eligibility refusal, `retry_after` handling, bounded retries, and cleanup
+after failure. Run them against fakes — never against live accounts — and
+add your own for: (1) a permission-denied response (worker stops, does not
+fall back to a circumventing route), (2) a rate-limit response (worker
+backs off for the stated delay, state unchanged), and (3) a crash between
+"action succeeded" and "state saved" (reconciliation detects the prior
+action instead of repeating it). A recipe that has only passed mocks is
+labelled as such; it is not live-verified.
 
 ## Security
 
@@ -70,8 +133,9 @@ removed. Placeholders only: `YOUR_API_KEY`, `YOUR_BOT_TOKEN`,
   value, email addresses) before pushing.
 - **Respect provider limits and safety systems.** Do not rotate accounts to
   evade credit limits, farm free minutes, or route a moderation-blocked
-  request through another service to evade the block. Reword mildly, use
-  the approved route, or drop the request.
+  request through another service to evade the block. Neutral wording is
+  only for describing a genuinely safe request accurately; if the request
+  itself is disallowed, drop it rather than rewording to evade moderation.
 - **People in generated media** should be clearly fictional or consented,
   and clearly adult. Personas are characters, not impersonations of real
   people.

@@ -55,13 +55,35 @@ CAPTURE THE CONNECTION
   Answering an echo starts a loop with nobody on the other side.
 - Save the chat id and sender from every incoming business message. A bot
   cannot message a chat it never saved, so proactive notes fail without
-  that record.
+  that record. Treat saved chat IDs/names as personal data: store the
+  minimum, restrict state-file access, keep it out of public repos, and
+  delete records for people who opt out or after your retention period.
+- VALIDATE BEFORE EVERY ACTION: the update's business_connection_id must
+  match the saved connection, the connection must still be enabled, and
+  the specific right for the action (can_reply, can_read_messages,
+  can_manage_stories, delete rights) must be granted. A mismatched,
+  disabled, or under-privileged connection means stop and alert the
+  owner — never act on an unvalidated connection.
+- can_reply is limited: replies are only possible in eligible private
+  chats where the person sent an inbound message within the last 24
+  hours. Outside that window (or in groups/channels, or after opt-out),
+  do not reply through the connection and do not route around the limit.
+  Disclose automated replies appropriately and honour opt-out at once.
+- Private messages/voice notes go to external transcription/voice
+  processors only with appropriate consent; say which processor is used
+  when it is not obvious.
 
 REPLY FLOW — seen, typing, then reply
 - Mark EVERY incoming business message as read first, for every type:
   text, voice, photo, video, emoji, sticker. Use readBusinessMessage with
   the business_connection_id, chat_id, and message_id. The sender watches
   the double tick; do this before anything slow.
+- Dispatch by the ACTUAL message type. Only voice/audio messages go to
+  transcription; photo/video/document/sticker/emoji/location/etc. are
+  handled as what they are (caption if present, otherwise a brief
+  acknowledgement or escalation to the owner) — never feed a sticker or
+  photo to the transcriber as if it were voice, and never guess content
+  you cannot see.
 - Mark a voice note seen BEFORE downloading or transcribing it, then
   transcribe it in the sender's language and reply to what they actually
   said. Never claim a voice note cannot be heard when a transcription
@@ -77,13 +99,22 @@ REPLY FLOW — seen, typing, then reply
   found"). Do not retry reactions; answer with text instead.
 
 STORIES AS THE ACCOUNT
-- Post stories with postStory + business_connection_id (multipart photo or
-  video attach, active_period in seconds, e.g. 86400). The method is
-  postStory — sendStory returns 404.
-- postStory has NO privacy parameter. Visibility inherits the account's
-  story-privacy setting in the app (Settings → Privacy and Security →
-  Stories). If stories are not visible to everyone, that app setting is
-  the fix; there is no API flag for it.
+- Post stories with postStory + business_connection_id. The method is
+  postStory — sendStory returns 404. content is a JSON-serialised
+  InputStoryContent object, NOT the uploaded file: for multipart, send
+  content={"type":"photo","photo":"attach://story_media"} and attach the
+  image as the story_media file part, with a valid active_period (see
+  current allowed values in the official docs) and only when the
+  can_manage_stories right is granted. Check current content constraints
+  (media type/size/duration) before sending.
+  Official references: https://core.telegram.org/bots/api#poststory and
+  https://core.telegram.org/bots/api#businessbotrights
+- postStory has no audience parameter you can rely on to widen visibility.
+  Do NOT guarantee that visibility simply inherits the account's
+  story-privacy setting: verify the actual audience from a second account
+  after the first story (and after any privacy-setting change), and fix
+  the app setting (Settings → Privacy and Security → Stories) if the
+  verified audience is not the intended one.
 - If stories mirror another platform, enqueue them through the same queue
   scheduler as that platform instead of posting directly, so approvals and
   retries stay in one place. Uncertain results go to a held folder and are
@@ -121,8 +152,11 @@ ACTIVITY (only if I asked for it)
 4. **Test from a second account you control**: send one message of each type
    (text, voice, photo, sticker/emoji). Verify seen ticks first, then
    typing, then reply; verify a voice reply arrives as a voice note.
-5. **Test a story** with `postStory`; check visibility from another account
-   and fix the app's story-privacy setting if needed.
+5. **Test a story** with `postStory` (correct multipart shape below);
+   verify the actual audience from another account — do not assume
+   inheritance — and fix the app's story-privacy setting if needed.
+   Start stories/replies in dry-run/manual-approval mode until the owner
+   has approved one of each.
 6. **Record identity/scope/escalation rules** with the watcher config, plus
    the saved-chats file for proactive notes.
 7. **Enable the watcher** on your normal cadence (1-minute checks with
@@ -131,21 +165,61 @@ ACTIVITY (only if I asked for it)
 ## Sanitised example code
 
 Reply flow sketch (helper `call(method, params)` as in
-telegram-multi-bot-personas; multipart variant for file sends):
+telegram-multi-bot-personas; `call_multipart(method, fields, files)` for
+file sends). Validation and type dispatch are the point:
 
 ```python
-def handle_business_message(update, conn, transcribe, compose_reply):
+import json, time
+
+def validate_connection(update, conn, required_right):
+    """Refuse to act on a mismatched/disabled/under-privileged connection."""
+    bcid = update.get("business_connection_id") or conn.get("id")
+    if bcid != conn.get("id"):
+        raise PermissionError("business_connection_id mismatch — not acting")
+    if not conn.get("is_enabled"):
+        raise PermissionError("business connection disabled — not acting")
+    if not conn.get("rights", {}).get(required_right):
+        raise PermissionError(f"missing right: {required_right}")
+    return bcid
+
+def eligible_to_reply(msg, now=None):
+    """can_reply: eligible PRIVATE chat, inbound message within 24 hours,
+    and not opted out (check your opt-out list before calling this)."""
+    if msg.get("chat", {}).get("type") != "private":
+        return False
+    return (now or time.time()) - msg.get("date", 0) <= 24 * 3600
+
+def message_kind(msg):
+    for kind in ("text", "voice", "audio", "photo", "video", "document",
+                 "sticker", "animation", "location", "contact"):
+        if kind in msg:
+            return kind
+    return "other"
+
+def handle_business_message(update, conn, transcribe, compose_reply,
+                            opted_out=lambda chat_id: False):
     msg = update["business_message"]
     chat_id, message_id = msg["chat"]["id"], msg["message_id"]
-    bcid = conn["id"]
+    bcid = validate_connection(update, conn, "can_reply")
+    if opted_out(chat_id) or not eligible_to_reply(msg):
+        return "not-eligible-or-opted-out"   # stop; no alternate route
 
     # 1. Seen first — every type, voice before transcription.
     call("readBusinessMessage", {
         "business_connection_id": bcid,
         "chat_id": chat_id, "message_id": message_id})
 
-    # 2. Understand it.
-    text = msg.get("text") or transcribe(msg)   # voice/photo/etc.
+    # 2. Understand it, dispatched by actual type. Only voice/audio is
+    #    transcribed; other types use their caption or a plain note.
+    kind = message_kind(msg)
+    if kind == "text":
+        text = msg["text"]
+    elif kind in ("voice", "audio"):
+        text = transcribe(msg)           # consent for external processing
+    elif msg.get("caption"):
+        text = msg["caption"]
+    else:
+        text = f"[{kind} message with no caption]"
 
     # 3. Typing, then reply in the sender's language.
     call("sendChatAction", {
@@ -155,6 +229,7 @@ def handle_business_message(update, conn, transcribe, compose_reply):
     call("sendMessage", {
         "business_connection_id": bcid,
         "chat_id": chat_id, "text": reply})
+    return "replied"
 ```
 
 Voice reply and story (multipart; field names matter):
@@ -162,23 +237,72 @@ Voice reply and story (multipart; field names matter):
 ```python
 # sendVoice: multipart fields business_connection_id, chat_id,
 # voice=@reply.ogg  (attach the file; do not send JSON)
-# postStory: multipart fields business_connection_id,
-# content=@photo.jpg (or video), active_period=86400,
-# post_to_chat_page=true if you want it on the chat page.
-# NOTE: the method is postStory. sendStory 404s.
-# NOTE: no privacy field exists; visibility follows the account setting.
+
+def post_story_photo(conn, photo_path, active_period=86400):
+    """postStory: content is JSON-serialised InputStoryContent pointing at
+    the attached file part via attach:// — it is NOT the file itself.
+    Requires the can_manage_stories right; check current media constraints
+    and allowed active_period values in the official docs:
+    https://core.telegram.org/bots/api#poststory
+    https://core.telegram.org/bots/api#businessbotrights
+    """
+    bcid = validate_connection({}, conn, "can_manage_stories")
+    fields = {
+        "business_connection_id": bcid,
+        "content": json.dumps(
+            {"type": "photo", "photo": "attach://story_media"}),
+        "active_period": str(active_period),
+        "post_to_chat_page": "true",
+    }
+    with open(photo_path, "rb") as f:
+        files = {"story_media": ("story.jpg", f.read(), "image/jpeg")}
+    return call_multipart("postStory", fields, files)
+    # NOTE: the method is postStory. sendStory 404s.
+    # NOTE: no audience field to widen visibility; VERIFY the audience
+    # from a second account instead of assuming inheritance.
 ```
 
-State files (no secrets in either):
+State files (no secrets in either; restrict access, minimise, expire):
+
+`business-connection.json`:
 
 ```json
-// business-connection.json
 {"id": "YOUR_BUSINESS_CONNECTION_ID", "is_enabled": true,
  "rights": {"can_reply": true, "can_read_messages": true,
             "can_manage_stories": true}}
+```
 
-// business-chats.json
+`business-chats.json`:
+
+```json
 {"YOUR_CHAT_ID": {"first_name": "Example", "username": "example_user"}}
+```
+
+Mock tests (fakes only):
+
+```python
+# test_business_mocks.py — with the functions above in scope and a fake
+# call() recording its arguments; transcribe must NOT run for a sticker.
+import time
+conn = {"id": "bc-1", "is_enabled": True,
+        "rights": {"can_reply": True, "can_manage_stories": True}}
+base = {"chat": {"id": 1, "type": "private"}, "message_id": 7,
+        "date": int(time.time())}
+
+# Wrong connection id: refused before any API call.
+try:
+    validate_connection({"business_connection_id": "other"}, conn, "can_reply")
+    raise AssertionError("should have refused")
+except PermissionError:
+    pass
+
+# Sticker is dispatched as sticker, never transcribed.
+assert message_kind({**base, "sticker": {}}) == "sticker"
+
+# Inbound message older than 24h, or a group chat: not eligible to reply.
+assert not eligible_to_reply({**base, "date": int(time.time()) - 25 * 3600})
+assert not eligible_to_reply({**base, "chat": {"id": 1, "type": "group"}})
+print("mock tests passed")
 ```
 
 ## Permissions, external services, side effects, expected costs
@@ -209,7 +333,14 @@ to the account's story-privacy setting; job moved to done only after the
 
 - No listened-ring clearing, no view-once opening, reactions on business
   messages may fail — all app-login-only. Say so once at setup.
-- Story privacy is account-controlled, not API-controlled.
+- Story audience must be verified, not assumed: there is no API flag to
+  widen it, and inheritance from the account setting is an observation to
+  re-check, not a guarantee.
+- `can_reply` only covers eligible private chats with an inbound message
+  in the last 24 hours; validate connection id, enabled state, and the
+  specific right before every action (official references:
+  https://core.telegram.org/bots/api#poststory and
+  https://core.telegram.org/bots/api#businessbotrights).
 - The bot can only message chats it has saved from incoming business
   messages (or otherwise legitimately knows).
 - MTProto session tokens must never live in an agent vault/chat/files. The
@@ -222,6 +353,13 @@ to the account's story-privacy setting; job moved to done only after the
 
 ## How it was tested
 
+Evidence status: author-reported production experience (December 2026) for
+the connection/reply/story behaviour below. The validation, type-dispatch,
+and corrected `postStory` multipart code above were revised on 2026-12-17
+after review and are covered by the mock tests in this file; the revised
+code as written is not live-verified. Re-check the official references
+above before relying on field names or rights.
+
 - Business connection captured live (enabled, can_reply plus read/story
   rights) and persisted; replies sent as the account.
 - Seen-first flow verified across message types, including voice marked
@@ -231,8 +369,9 @@ to the account's story-privacy setting; job moved to done only after the
 - Reaction attempt on a business message reproduced the 400 failure;
   text reply used instead.
 - Stories posted with `postStory` (photo and video, `active_period` 86400);
-  `sendStory` confirmed 404; visibility traced to the account's app-side
-  story-privacy setting, not an API parameter.
+  `sendStory` confirmed 404; story audience verified from a second account
+  and traced to the account's app-side story-privacy setting in that test —
+  an observation to re-verify, not an inheritance guarantee.
 - MTProto route assessed and refused for vault storage; own-machine bridge
   design documented as the safe alternative (bridge itself untested in
   production at time of writing).

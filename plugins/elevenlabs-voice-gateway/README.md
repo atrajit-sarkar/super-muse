@@ -51,13 +51,18 @@ voice work.
 - Default voice: the one I name in my config. If a voice returns 402 on one
   workspace, tell me plainly and use the fallback voice/workspace I approved;
   do not silently switch voices.
-- Transcribe every voice note I send with the gateway's Scribe route before
-  replying, in the language I spoke. Do not rely on the chat app's automatic
-  transcript when the gateway is available.
-- For a talking reel, generate the voice file FIRST, then hand that exact
-  file to the video generator demanding the audio unchanged with lip sync.
-  Never use a video model's native generated voice when I have approved a
-  gateway voice.
+- Transcribe voice notes with the gateway's Scribe route before replying,
+  in the language spoken — only for recordings I sent for that purpose or
+  where the sender consented to external transcription. Private recordings
+  from other people are not sent to a third-party processor without
+  appropriate consent. Do not rely on the chat app's automatic transcript
+  when the gateway is available.
+- For a talking reel, generate the voice file FIRST, then use an
+  audio-conditioned video route that accepts that exact file as input, or
+  mux the exact voice track in post-production. A text prompt alone cannot
+  guarantee exact audio preservation or lip sync — verify the output audio
+  (duration/waveform/transcript) before delivering. Never use a video
+  model's native generated voice when I have approved a gateway voice.
 - Verify the connector with a harmless read (list voices) before the first
   real generation, and report which workspace/voice actually answered.
 ```
@@ -68,15 +73,26 @@ voice work.
    workspace you want to expose. Note which plan each workspace is on; library
    or cloned voices may be plan-gated.
 2. **Deploy the gateway.** A minimal Worker-style gateway needs three routes
-   (adapt names to your implementation; these are the shapes this pattern was
-   verified with):
-   - `GET /v1/voices?workspace=<name>` — list voices for a workspace.
+   (adapt names to your implementation):
+   - `GET /v1/voices?workspace=<name>` — list voices for a workspace. The
+     gateway's own route may stay `/v1/voices`, but upstream it must call
+     ElevenLabs **`GET /v2/voices`** (the old upstream `GET /v1/voices` is
+     deprecated) and follow pagination (`page_size` / `next_page_token`)
+     until `has_more` is false. Official reference:
+     https://elevenlabs.io/docs/api-reference/voices/search
    - `POST /v1/tts` — JSON `{workspace, voice_id, text, model_id?}`; returns
      audio bytes (or a JSON envelope with a download URL).
-   - `POST /v1/transcribe` — multipart audio upload; returns `{text, language}`.
+   - `POST /v1/transcribe` — multipart audio upload; returns transcript JSON.
+     Implemented in the example below as a forwarding route; confirm the
+     current ElevenLabs speech-to-text endpoint/fields in their docs before
+     relying on it (labelled implementation task until you run it live).
    The gateway checks the caller's Bearer token, looks up the workspace's
    ElevenLabs key from its own secret store, and forwards to
-   `api.elevenlabs.io` with the `xi-api-key` header.
+   `api.elevenlabs.io` with the `xi-api-key` header. It must also: reject
+   missing gateway credentials and unknown workspaces, validate
+   voice/model inputs and request size, enforce rate/cost limits, return
+   sanitised errors (never forward upstream error bodies or secrets
+   verbatim), and refuse redirects on credential-carrying requests.
 3. **Store secrets server-side only.** ElevenLabs keys go in the gateway's
    secret store (for example Worker secrets). The gateway token is a separate
    random secret you generate.
@@ -92,7 +108,11 @@ voice work.
 
 ## Sanitised example code
 
-Gateway sketch (Cloudflare Worker style; adapt to your platform):
+Gateway sketch (Cloudflare Worker style; adapt to your platform). This is
+a hardened skeleton: validation, limits, sanitised errors, redirect
+refusal, upstream `/v2/voices` pagination, and a transcribe forwarder are
+shown; the in-memory rate limiter is per-isolate only — use your platform's
+durable store (KV/Durable Object/Redis) for a real global limit:
 
 ```js
 // Secrets: GATEWAY_TOKEN, ELEVENLABS_KEY_MAIN, ELEVENLABS_KEY_ALT
@@ -100,61 +120,150 @@ const WORKSPACES = {
   main: (env) => env.ELEVENLABS_KEY_MAIN,
   alt:  (env) => env.ELEVENLABS_KEY_ALT,
 };
+const MODELS = new Set(["eleven_multilingual_v2"]); // your allow-list
+const MAX_TEXT = 2000;          // characters per TTS request (cost bound)
+const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
+const RATE = { limit: 30, windowMs: 60_000 };   // requests per window
+const hits = new Map();         // per-isolate sketch; use durable store
+
+function fail(status, error) {
+  return Response.json({ error }, { status });  // sanitised, no upstream body
+}
+function rateLimited(now) {
+  const recent = (hits.get("all") || []).filter((t) => now - t < RATE.windowMs);
+  recent.push(now); hits.set("all", recent);
+  return recent.length > RATE.limit;
+}
+async function upstream(path, key, init = {}) {
+  // redirect:"manual" — never follow a redirect carrying credentials.
+  const r = await fetch(`https://api.elevenlabs.io${path}`, {
+    ...init, redirect: "manual",
+    headers: { "xi-api-key": key, ...(init.headers || {}) },
+  });
+  if (r.status >= 300 && r.status < 400) return null;  // refused redirect
+  return r;
+}
 
 export default {
   async fetch(request, env) {
-    if (request.headers.get("Authorization") !== `Bearer ${env.GATEWAY_TOKEN}`) {
-      return new Response("unauthorized", { status: 401 });
+    if (!env.GATEWAY_TOKEN ||
+        request.headers.get("Authorization") !== `Bearer ${env.GATEWAY_TOKEN}`) {
+      return fail(401, "unauthorized");       // missing/wrong credentials
     }
+    if (rateLimited(Date.now())) return fail(429, "rate limit exceeded");
     const url = new URL(request.url);
+    const workspace = url.searchParams.get("workspace") || "main";
+    if (!(workspace in WORKSPACES)) return fail(400, "unknown workspace");
+    const key = WORKSPACES[workspace](env);
+    if (!key) return fail(500, "workspace not configured");
 
-    if (url.pathname === "/v1/voices") {
-      const key = WORKSPACES[url.searchParams.get("workspace") || "main"](env);
-      return fetch("https://api.elevenlabs.io/v1/voices", {
-        headers: { "xi-api-key": key },
-      });
+    if (url.pathname === "/v1/voices" && request.method === "GET") {
+      // Gateway route stays /v1/voices; upstream is GET /v2/voices with
+      // pagination. https://elevenlabs.io/docs/api-reference/voices/search
+      const voices = []; let token = null;
+      for (let page = 0; page < 20; page++) {          // bounded pages
+        const q = new URLSearchParams({ page_size: "100" });
+        if (token) q.set("next_page_token", token);
+        const r = await upstream(`/v2/voices?${q}`, key);
+        if (!r || !r.ok) return fail(502, "voice list failed");
+        const data = await r.json();
+        voices.push(...(data.voices || []));
+        if (!data.has_more || !data.next_page_token) break;
+        token = data.next_page_token;
+      }
+      return Response.json({ voices });
     }
 
     if (url.pathname === "/v1/tts" && request.method === "POST") {
-      const { workspace = "main", voice_id, text, model_id } = await request.json();
-      const key = WORKSPACES[workspace](env);
-      return fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voice_id}`, {
-        method: "POST",
-        headers: { "xi-api-key": key, "Content-Type": "application/json" },
-        body: JSON.stringify({ text, model_id: model_id || "eleven_multilingual_v2" }),
+      let body;
+      try { body = await request.json(); } catch { return fail(400, "bad json"); }
+      const { voice_id, text, model_id = "eleven_multilingual_v2" } = body;
+      if (!/^[A-Za-z0-9_-]{8,64}$/.test(voice_id || "")) {
+        return fail(400, "invalid voice_id");
+      }
+      if (!MODELS.has(model_id)) return fail(400, "model not allowed");
+      if (typeof text !== "string" || !text || text.length > MAX_TEXT) {
+        return fail(400, "text missing or too long");
+      }
+      const r = await upstream(`/v1/text-to-speech/${voice_id}`, key, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, model_id }),
+      });
+      if (!r) return fail(502, "upstream redirect refused");
+      if (!r.ok) return fail(r.status === 402 ? 402 : 502, "tts failed");
+      return new Response(r.body, {
+        headers: { "Content-Type": r.headers.get("Content-Type") || "audio/mpeg" },
       });
     }
 
-    // Add /v1/transcribe similarly: forward the multipart upload to the
-    // ElevenLabs speech-to-text (Scribe) endpoint with the workspace key.
-    return new Response("not found", { status: 404 });
+    if (url.pathname === "/v1/transcribe" && request.method === "POST") {
+      // Implementation task until run live: forward the multipart upload to
+      // the current ElevenLabs speech-to-text endpoint; confirm its path
+      // and required fields (e.g. model_id) in the official docs first.
+      const len = Number(request.headers.get("Content-Length") || 0);
+      if (len > MAX_AUDIO_BYTES) return fail(413, "audio too large");
+      const form = await request.formData();
+      if (!form.get("file")) return fail(400, "missing audio file");
+      if (!form.get("model_id")) form.set("model_id", "scribe_v1");
+      const r = await upstream("/v1/speech-to-text", key,
+                               { method: "POST", body: form });
+      if (!r) return fail(502, "upstream redirect refused");
+      if (!r.ok) return fail(502, "transcription failed");
+      const data = await r.json();
+      return Response.json({ text: data.text || "",
+                             language: data.language_code || null });
+    }
+
+    return fail(404, "not found");
   },
 };
 ```
 
 Agent-side helper sketch (Python; token comes from the vault surrogate, never
-from a file or environment variable you type by hand):
+from a file or environment variable you type by hand). Includes a working
+`transcribe` command shape (multipart), so the helper is not missing the
+command the prompt promises:
 
 ```python
 #!/usr/bin/env python3
 """Voice gateway helper. Token lives in the agent's secure vault."""
-import json, sys, urllib.request
+import json, mimetypes, os, sys, urllib.request, uuid
 
 HOST = "your-gateway.example.workers.dev"
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args):
-        raise RuntimeError("redirect refused")
+        raise RuntimeError("redirect refused: credentials not forwarded")
 
-def call(path, payload=None):
+def build_multipart(fields, file_field, file_path):
+    boundary = "----gateway" + uuid.uuid4().hex
+    body = b""
+    for name, value in fields.items():
+        body += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                 f'name="{name}"\r\n\r\n{value}\r\n').encode()
+    ctype = mimetypes.guess_type(file_path)[0] or "application/octet-stream"
+    with open(file_path, "rb") as f:
+        data = f.read()
+    body += (f"--{boundary}\r\nContent-Disposition: form-data; "
+             f'name="{file_field}"; filename="{os.path.basename(file_path)}"'
+             f"\r\nContent-Type: {ctype}\r\n\r\n").encode() + data
+    body += f"\r\n--{boundary}--\r\n".encode()
+    return body, f"multipart/form-data; boundary={boundary}"
+
+def call(path, payload=None, multipart=None):
+    if multipart is not None:
+        data, ctype = multipart
+    elif payload is not None:
+        data, ctype = json.dumps(payload).encode(), "application/json"
+    else:
+        data, ctype = None, "application/json"
     request = urllib.request.Request(
-        f"https://{HOST}{path}",
-        data=json.dumps(payload).encode() if payload is not None else None,
-        headers={"Content-Type": "application/json"},
-        method="POST" if payload is not None else "GET",
+        f"https://{HOST}{path}", data=data,
+        headers={"Content-Type": ctype},
+        method="POST" if data is not None else "GET",
     )
     # add_surrogate_to_request(request, "custom.voice-gateway",
-    #                          allowed_hosts=[HOST])  # vault Bearer injection
+    #                          allowed_hosts=[HOST])  # vault Bearer token
     with urllib.request.build_opener(NoRedirect()).open(request, timeout=120) as r:
         return r.read()
 
@@ -166,7 +275,36 @@ if __name__ == "__main__":
         audio = call("/v1/tts", {"voice_id": "YOUR_VOICE_ID", "text": sys.argv[2]})
         open("voice-note.mp3", "wb").write(audio)
         print("voice-note.mp3")
+    elif cmd == "transcribe":
+        # Only for recordings you have consent to send for transcription.
+        body = build_multipart({"workspace": "main"}, "file", sys.argv[2])
+        print(call("/v1/transcribe?workspace=main", multipart=body).decode())
 ```
+
+Mock tests (fakes only; no network, no credits spent):
+
+```python
+# test_gateway_helper_mocks.py — build_multipart / NoRedirect in scope.
+import os, tempfile
+with tempfile.NamedTemporaryFile(suffix=".ogg", delete=False) as f:
+    f.write(b"fake-audio"); path = f.name
+body, ctype = build_multipart({"workspace": "main"}, "file", path)
+assert b"fake-audio" in body and b'name="file"' in body
+assert ctype.startswith("multipart/form-data; boundary=")
+os.unlink(path)
+try:
+    NoRedirect().redirect_request(None, None, 302, "Found", {}, "https://x.test/")
+    raise AssertionError("redirect must be refused")
+except RuntimeError:
+    pass
+print("mock tests passed")
+```
+
+Gateway-side behaviours to test with a mocked upstream before deploying:
+missing/wrong gateway token → 401; unknown workspace → 400; oversized
+text/audio → 400/413; upstream 3xx → 502 with no credential forwarded;
+upstream error body never appears in the gateway response; `/v2/voices`
+pagination follows `next_page_token` until `has_more` is false.
 
 ## Permissions, external services, side effects, expected costs
 
@@ -222,13 +360,22 @@ Input: a 20-second voice note in any supported language, uploaded to
 
 ## How it was tested
 
+Evidence status: author-reported production experience (December 2026) for
+the gateway pattern below. The hardened gateway/helper code above
+(validation, limits, sanitised errors, redirect refusal, `/v2/voices`
+pagination, transcribe command) was revised on 2026-12-17 after review and
+is covered by the mock tests in this file; as written it is not
+live-verified. Start paid generation in dry-run/manual-approval mode and
+cap per-day characters/credits in the gateway.
+
 - Gateway connected to the agent via a Bearer-token custom connector and
   verified with a voice-list read before first generation.
 - Voice notes generated through the gateway and delivered in chat; Scribe
   transcription used on incoming voice notes in a non-English language and
   compared against the chat app's automatic transcript (gateway was better).
 - Talking-reel method tested end to end: gateway voice file generated first,
-  then handed to a video generator with an "exact audio, lip sync" prompt;
+  then supplied to an audio-conditioned video route and the output checked;
   the result was judged clearly better than the video model's native voice.
+  (A prompt alone would not have guaranteed audio preservation.)
 - A library voice returning `402` on a free-plan workspace was reproduced and
   handled by routing that voice to a paid workspace / approved fallback.

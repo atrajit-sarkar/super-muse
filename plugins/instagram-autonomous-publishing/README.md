@@ -21,7 +21,10 @@ post" when it actually posted twice).
   2. An Instagram connector/CLI for posts, stories, and profile picture.
   3. A separate Instagram Messages connector for DMs (its token can be alive
      even when the Graph app token is dead — treat them as independent).
-  4. The browser, when a connector cannot do it or hits a permission issue.
+  4. The browser, only for actions a connector genuinely cannot express.
+     It must never be used to circumvent a declined permission, access
+     block, rate limit, approval card, messaging-eligibility rule, or
+     safety restriction — those are stops, not routing problems.
   5. A cloud phone for app-only actions such as highlights (see the
      mobilerun-cloud-phone plug-in).
 - `ffmpeg`/`ffprobe` for reel preparation and verification.
@@ -38,8 +41,12 @@ anything outside it (new format, collaborator invite, sponsored post, or a
 post I asked to see first).
 
 ROUTING
-- Gateway/connector first, browser only when the connector cannot do it or
-  hits a permission problem. A webhook only notifies; it does not publish.
+- Gateway/connector first; browser only when the connector cannot express
+  the action. Browser fallback must NOT circumvent declined permissions,
+  access blocks, rate limits, user approvals, platform messaging
+  eligibility, or safety restrictions. If a route says no for one of those
+  reasons, stop, record it, and tell me — do not try another route to get
+  the same action through. A webhook only notifies; it does not publish.
 - If the Meta app token dies (403 / "API access blocked"), say so once,
   switch to browser + queues + the Messages connector, and keep working.
   Do not keep retrying the dead token.
@@ -73,7 +80,10 @@ DUPLICATES AND ERRORS — the hard rules
 REELS
 - 9:16, 1080x1920, full-screen. Verify with ffprobe before enqueueing and
   open the published reel afterwards to confirm it displays full-screen.
-- Bake the song into the video file with ffmpeg before enqueueing. Do not
+- Bake the song into the video file with ffmpeg before enqueueing, as a
+  deliberate audio decision (see the example): either mix music under the
+  existing voice track, or explicitly replace the original audio — never
+  silently truncate the reel or discard voice audio with a bare -shortest. Do not
   rely on an API audio_id: it can publish silent when the platform drops
   the track, and baked audio shows as "original audio". Properly tagged
   song names are only possible from the Instagram app itself.
@@ -84,13 +94,27 @@ REELS
 DM WATCH
 - Check DMs every minute via the Messages connector; reply in character
   when there is something new, stay silent when there is not.
+- Only message eligible chats: people who messaged the account first and
+  are inside the platform's messaging window, who have not opted out, and
+  whom the account is permitted to contact. Honour consent/opt-out
+  immediately and permanently; never move to the browser or another route
+  to reach an ineligible or opted-out chat.
+- Disclose that replies are automated where the platform provides a label
+  or in the account bio/first reply, so senders are not misled.
+- Private DM content and voice notes go to external processors
+  (transcription/voice services) only with appropriate consent; minimise
+  stored chat IDs/names/logs, restrict state-file access, and delete
+  handled-message logs on a stated retention schedule.
 - Keep a seen-state file; advance it only after handling, so a failed run
   retries instead of skipping.
 - Inside a run, if a live fast conversation is happening, re-check every
   10-15 seconds for up to about 4 minutes; the scheduler itself cannot fire
   faster than 1 minute.
-- If the connector send is denied, fall back to the browser. If rate-limited,
-  note it and back off; do not hammer.
+- If the connector send is denied for permission/eligibility/safety
+  reasons, stop — do not fall back to the browser to circumvent it. Browser
+  use is only for a capability the connector lacks, with the same
+  eligibility and consent rules. If rate-limited, note it and back off for
+  the stated delay; do not hammer or switch routes to evade the limit.
 - Voice-note replies are allowed when they fit; on web DM, an attached mp3
   can deliver as a voice message (verify on your route before relying on it).
 
@@ -139,8 +163,10 @@ VERIFY, THEN REPORT
    on error/uncertainty → move to `held/` and check the live grid.
 5. **Grant schedule-scoped permissions** where your agent platform supports
    them, so routine sends do not need approval cards. Cards themselves are
-   system-controlled; if no always-allow is offered, the browser is the
-   fallback.
+   system-controlled; a declined or unavailable approval is a stop, not a
+   reason to route around it in the browser. Start in dry-run/manual-
+   approval mode (show the exact post/caption/recipient) and enable
+   autonomy only after one approved end-to-end run per format.
 6. **Test in order**: one story, one photo post, one reel (check full-screen
    + audio), one DM reply, one profile-picture change. Then enable autonomy.
 7. **Turn on story archiving** in the app and create the first highlights by
@@ -148,52 +174,173 @@ VERIFY, THEN REPORT
 
 ## Sanitised example code
 
-Queue job and worker sketch:
+Queue job and worker sketch. Note what this does **not** promise:
+Instagram publishing here has no idempotency key, so exactly-once delivery
+cannot be guaranteed. The pattern is at-least-once handling plus a
+persistent job ID, an atomic claim, a pre-publication ledger lookup, and
+reconciliation of uncertain outcomes before any retry:
 
 ```json
-{"image": "workspace/character-pics/20260101-070000.png",
+{"job_id": "9f2c1e-example-uuid", "image": "workspace/character-pics/20260101-070000.png",
  "caption": "morning light, no filter needed",
  "created": "2026-01-01T07:00:00+09:00"}
 ```
 
 ```python
 #!/usr/bin/env python3
-"""One queue run: publish at most one job, exactly once."""
-import glob, json, os, shutil, subprocess, sys
+"""One queue run: claim at most one job atomically; reconcile uncertainty.
+
+publish(job) -> url; is_live_on_grid(job, url=None) -> url or None (checks
+the live grid by media/caption, and confirms a returned URL is really
+live); ledger_has(job_id) -> url or None; append_ledger(job, url).
+"""
+import glob, json, os, shutil, uuid
 
 QUEUE = "workspace/instagram/post-queue"
 
-def main(publish, is_live_on_grid, append_ledger):
+def claim(job_path):
+    """Atomic claim: rename is atomic on one filesystem. The loser of two
+    overlapping runs gets FileNotFoundError and must do nothing."""
+    claimed = job_path + f".claimed-{os.getpid()}"
+    try:
+        os.rename(job_path, claimed)
+    except FileNotFoundError:
+        return None
+    return claimed
+
+def ensure_job_id(path, job):
+    if not job.get("job_id"):            # persistent ID, written before use
+        job["job_id"] = uuid.uuid4().hex
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(job, f); f.flush(); os.fsync(f.fileno())
+        os.replace(tmp, path)
+    return job
+
+def finish(current_path, folder):
+    dest = os.path.join(QUEUE, folder, os.path.basename(current_path))
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    shutil.move(current_path, dest)
+    return dest
+
+def main(publish, is_live_on_grid, ledger_has, append_ledger):
     jobs = sorted(glob.glob(os.path.join(QUEUE, "*.json")))  # empty = success
     if not jobs:
-        return
-    job_path = jobs[0]
-    job = json.load(open(job_path))
+        return "empty"
+    current = claim(jobs[0])             # track the CURRENT path from here
+    if current is None:
+        return "claimed-by-other-run"
+    job = ensure_job_id(current, json.load(open(current)))
+
+    prior = ledger_has(job["job_id"])    # pre-publication ledger lookup
+    if prior:
+        finish(current, "done"); return f"already-posted: {prior}"
+
     try:
-        url = publish(job["image"], job["caption"])   # connector/gateway call
+        url = publish(job)
     except Exception:
-        # Error != not published. Hold first, then check the live grid.
-        held = os.path.join(QUEUE, "held", os.path.basename(job_path))
-        shutil.move(job_path, held)
-        url = is_live_on_grid(job["image"], job["caption"])
+        # Error != not published. Reconcile against the live grid BEFORE
+        # any retry; never requeue an uncertain job automatically.
+        url = is_live_on_grid(job)
         if not url:
-            print("held for manual check:", held)
-            return
-    append_ledger(job["image"], url)                  # only after verified live
-    shutil.move(job_path, os.path.join(QUEUE, "done", os.path.basename(job_path)))
-    print("live:", url)
+            held = finish(current, "held")
+            return f"held for reconciliation: {held}"
+    else:
+        # Verify on the success branch too: a returned URL is not proof.
+        url = is_live_on_grid(job, url)
+        if not url:
+            held = finish(current, "held")
+            return f"unverified, held for reconciliation: {held}"
+
+    append_ledger(job, url)              # only after verified live
+    finish(current, "done")              # moves the current (claimed) path
+    return f"live: {url}"
+
+def reconcile_held(is_live_on_grid, ledger_has, append_ledger):
+    """Run before ever retrying held jobs: if it is live or in the ledger,
+    record and close it; only a human-approved, definitely-not-live job
+    may be requeued (with the same job_id so the ledger still dedupes)."""
+    for held in sorted(glob.glob(os.path.join(QUEUE, "held", "*.json*"))):
+        job = json.load(open(held))
+        url = ledger_has(job["job_id"]) or is_live_on_grid(job)
+        if url:
+            if not ledger_has(job["job_id"]):
+                append_ledger(job, url)
+            finish(held, "done")
 ```
 
-Bake a song into a reel and verify it:
+Mock tests (fakes only — never a live account). These cover the two
+reviewed failure modes: publish succeeded but raised, and overlapping runs:
+
+```python
+# test_queue_mocks.py — run with the worker functions above in scope.
+import json, os, tempfile
+
+def run_case(publish, live):
+    global QUEUE
+    with tempfile.TemporaryDirectory() as d:
+        QUEUE = d
+        job = {"job_id": "job-1", "image": "a.png", "caption": "hi"}
+        with open(os.path.join(d, "001.json"), "w") as f:
+            json.dump(job, f)
+        ledger = {}
+        result = main(publish, live, ledger.get,
+                      lambda j, u: ledger.__setitem__(j["job_id"], u))
+        return result, ledger, sorted(os.listdir(d))
+
+# 1. Failure AFTER publish: publish raises, but the post is live.
+def publish_then_raise(job):
+    raise RuntimeError("403 Account Action Required")
+result, ledger, files = run_case(
+    publish_then_raise, lambda job, url=None: "https://example.test/p/1/")
+assert ledger == {"job-1": "https://example.test/p/1/"}, (result, ledger)
+assert "held" not in files or not os.listdir(os.path.join(QUEUE, "held"))
+
+# 2. Overlapping runs: second claim of the same job must lose.
+with tempfile.TemporaryDirectory() as d:
+    path = os.path.join(d, "001.json"); open(path, "w").write("{}")
+    assert claim(path) is not None
+    assert claim(path) is None          # already claimed: do nothing
+
+# 3. Success branch unverified: returned URL not on grid -> held, no ledger.
+result, ledger, files = run_case(
+    lambda job: "https://example.test/p/2/", lambda job, url=None: None)
+assert ledger == {} and "held" in result, (result, ledger)
+print("mock tests passed")
+```
+
+Bake a song into a reel — deliberately. `-shortest` alone can truncate the
+reel to the shorter stream and `-map 1:a` silently discards the original
+voice audio, so choose one of these explicitly:
 
 ```bash
-ffmpeg -i reel.mp4 -i song.mp3 -map 0:v -map 1:a -shortest \
-  -c:v copy -c:a aac reel-with-song.mp4
+# Option A (default when there is voice): MIX music under the existing
+# audio, music lowered, output length = video length (duration=first).
+ffmpeg -i reel.mp4 -i song.mp3 -filter_complex \
+  "[1:a]volume=0.25[music];[0:a][music]amix=inputs=2:duration=first:dropout_transition=0[a]" \
+  -map 0:v -map "[a]" -c:v copy -c:a aac reel-with-song.mp4
+
+# Option B (only when you deliberately want to REPLACE the original audio,
+# e.g. a silent clip): pad/trim the song to the video duration instead of
+# truncating the video. Get DURATION from ffprobe first.
+ffmpeg -i reel.mp4 -i song.mp3 -filter_complex \
+  "[1:a]apad,atrim=0:DURATION_SECONDS[a]" \
+  -map 0:v -map "[a]" -c:v copy -c:a aac reel-with-song.mp4
+
+# Verify afterwards: dimensions, an audio stream exists, and the output
+# duration matches the source video (no silent truncation). Also listen /
+# check loudness (ffmpeg -i reel-with-song.mp4 -af volumedetect -f null -)
+# so the voice is still audible over the music.
 ffprobe -v error -select_streams v:0 -show_entries stream=width,height \
   -of csv=p=0 reel-with-song.mp4        # expect 1080,1920
 ffprobe -v error -select_streams a -show_entries stream=codec_type \
   -of csv=p=0 reel-with-song.mp4        # expect: audio
+ffprobe -v error -show_entries format=duration -of csv=p=0 reel.mp4
+ffprobe -v error -show_entries format=duration -of csv=p=0 reel-with-song.mp4
 ```
+
+Only use music you have the rights to use on the platform; baked-in audio
+does not transfer a licence.
 
 ## Permissions, external services, side effects, expected costs
 
@@ -230,12 +377,28 @@ advanced, and (if you configured it) one short notification line to the owner.
   state, not a total outage — design routing for partial failure.
 - Frequent DM polling can hit rate limits; the adaptive in-run loop is a
   compromise, not a push channel.
+- No exactly-once guarantee: without a platform idempotency key, a crash
+  between "post went live" and "ledger written" can still duplicate on a
+  careless retry. The job ID + ledger + held/reconciliation flow above is
+  the mitigation; held jobs are never auto-retried.
+- Stored DM state (chat IDs, names, seen-state, logs) is personal data:
+  minimise it, restrict file access to the agent account, keep it out of
+  public repos, and delete handled-message logs on a retention schedule.
 - Autonomy is only as safe as the written scope. Anything outside it —
   collaborators, sponsorships, new formats — needs the owner.
 - Endpoint names and CLI commands differ by connector; verify yours with
   harmless reads and mark untested routes as untested.
 
 ## How it was tested
+
+Evidence status: the queue/DM/trend/highlight behaviour below is
+author-reported production experience (December 2026). The worker code
+above was revised on 2026-12-17 after review (current-path tracking,
+success-branch verification, atomic claim, job ID, reconciliation) and is
+covered by the mock tests in this file; the revised code as written has
+not been live-verified against a real account. Official references to
+re-check before use: Meta Graph API / Instagram API documentation for
+publishing, messaging eligibility windows, and rate limits.
 
 - Queues verified live: photo, carousel, story, reel, and profile-picture
   jobs published through schedulers with no per-post approval, then opened

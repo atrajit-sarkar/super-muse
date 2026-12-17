@@ -17,7 +17,9 @@ generated video, because no single route does everything:
    Good when the agent is the renderer, not the requester.
 
 Plus the **talking-reel method** that ties voice and video together:
-generate the voice first, then demand that exact audio with lip sync.
+generate the voice first, then use an audio-conditioned route (or
+post-production muxing) for that exact audio. A text prompt alone cannot
+guarantee exact audio preservation or lip sync.
 
 ## Supported agent / platform and prerequisites
 
@@ -40,9 +42,19 @@ per job. Never promise a route that is currently blocked; check first and
 say plainly which route you used.
 
 ROUTE 1 — pull-based generation service:
-- Submit jobs by POSTing JSON {type, prompt, request_id} to the service
-  webhook (Bearer token from the secure vault; register only its host).
-  type is "image" or "video". Generate a unique request_id per job.
+- Submit jobs by POSTing JSON {type, prompt, request_id, references} to
+  the service webhook (Bearer token from the secure vault; register only
+  its host). type is "image" or "video". Generate a unique request_id per
+  job and REUSE it on any retry of the same job (idempotency key): if the
+  service dedupes by request_id, a retry cannot double-spend; if it does
+  not, never auto-retry an ambiguous submission — reconcile against the
+  index first. References (image/audio) are passed explicitly as file IDs
+  or URLs the service can fetch, per that provider's upload contract —
+  a reference mentioned only in prose is not submitted.
+- Rights: only submit reference images, music, and voices you own or have
+  permission/licence to use this way (including voice-cloning consent).
+  Shared-folder access is minimised to the automation's account, and
+  inputs/outputs are deleted on a retention schedule.
 - There is no callback. Poll index.json in our shared Drive folder until
   jobs[request_id].status is "done" or "error", then download the result
   by its file_id through the Drive connector.
@@ -74,12 +86,25 @@ ROUTE 3 — renderer job queue (I am the renderer):
 
 TALKING REELS (all routes):
 - Generate the voice file FIRST with my approved voice (see the
-  elevenlabs-voice-gateway plug-in). Upload it where the video service can
-  reach it and prompt: use this exact voice audio unchanged, perfect lip
-  sync, light background music under the voice. Native generated voice
-  sounds robotic — do not use it when an approved voice exists.
+  elevenlabs-voice-gateway plug-in). A text prompt alone CANNOT guarantee
+  exact audio preservation or lip sync, however firmly worded. Use one of:
+  (a) an audio-conditioned model/route that accepts the voice file as an
+  explicit audio input, or (b) post-production: generate the video muted
+  or with guide audio, then mux the exact voice track (deliberate mix or
+  replace with ffmpeg, music under the voice) and, if needed, a dedicated
+  lip-sync pass. Native generated voice sounds robotic — do not use it
+  when an approved voice exists.
+- VERIFY the output before delivering: ffprobe duration/streams, extract
+  and compare the audio track (duration, loudness, transcript of the
+  speech) against the approved voice file, and frame-check lip movement
+  at start/middle/end. If the audio was regenerated or drifted, say so —
+  do not claim the exact voice was preserved.
 
 ALWAYS:
+- Bounded retries and timeouts on every route: cap attempts and spend per
+  job, set explicit submit/poll/download timeouts, and stop on a
+  policy refusal instead of rewording to evade it. Paid generations start
+  in dry-run/manual-approval mode until one approved run succeeds.
 - Keep the character's face unchanged from the reference; check frames
   before delivering or posting. Reject extra/duplicated hands, face drift,
   and slow-motion AI feel.
@@ -95,8 +120,13 @@ ALWAYS:
 1. Create the shared Drive folder and share it with the automation's account;
    agree the contract: webhook in, `index.json` + result files out.
 2. Register the webhook Bearer token in the agent's vault (single host).
-3. Write a client helper: `submit(type, prompt, reference?) -> request_id`,
-   `poll(request_id) -> status`, `download(file_id) -> path`.
+3. Write a client helper: `submit(type, prompt, references=[]) ->
+   request_id` (references actually included in the submission body, auth
+   header actually sent — see code), `poll(request_id) -> status`,
+   `download(file_id) -> path`. Provider-specific upload/authentication
+   differs: some services take Drive file IDs, some signed URLs, some
+   multipart uploads; implement your provider's contract and label
+   anything unrun as a skeleton.
    Note: some Drive CLIs print file content to stdout and leave `--output`
    empty; capture stdout if yours behaves that way.
 4. Test with one image job end to end before any video.
@@ -132,40 +162,86 @@ ALWAYS:
 
 ## Sanitised example code
 
-Route 1 client sketch:
+Route 1 client sketch — references and authentication are implemented in
+the submission, not left as comments. Adapt the reference shape
+(`file_id` vs URL vs multipart upload) and auth scheme to your provider's
+documented contract; until you run it against that provider, treat this as
+a tested-shape skeleton, not a verified integration:
 
 ```python
 #!/usr/bin/env python3
 """Pull-based generation client: webhook submit, Drive index poll."""
-import json, time, urllib.request, uuid
+import json, time, urllib.error, urllib.request, uuid
 
 WEBHOOK_HOST = "your-automation.example.com"
 INDEX_FILE_ID = "YOUR_INDEX_JSON_FILE_ID"   # in the shared Drive folder
+AUTH_HEADER = "Bearer YOUR_WEBHOOK_TOKEN"   # placeholder; vault injects
+                                            # the real token, host-scoped
+MAX_SUBMIT_ATTEMPTS = 2                     # bounded retries / spend
 
-def submit(job_type: str, prompt: str) -> str:
-    request_id = uuid.uuid4().hex
-    body = json.dumps(
-        {"type": job_type, "prompt": prompt, "request_id": request_id}
-    ).encode()
-    req = urllib.request.Request(
-        f"https://{WEBHOOK_HOST}/jobs", data=body,
-        headers={"Content-Type": "application/json"}, method="POST")
-    # Bearer token injected from the vault surrogate for this connector.
-    with urllib.request.urlopen(req, timeout=60) as r:
-        r.read()
-    return request_id
+def submit(job_type, prompt, reference_file_ids=(), audio_file_id=None,
+           request_id=None, opener=urllib.request.urlopen,
+           sleep=time.sleep):
+    """Submit one job. request_id is the idempotency key: generate once,
+    reuse on retry so a deduping service cannot double-charge. Reference
+    image/audio file IDs are part of the body the service receives."""
+    request_id = request_id or uuid.uuid4().hex
+    references = [{"kind": "image", "file_id": fid}
+                  for fid in reference_file_ids]
+    if audio_file_id:
+        references.append({"kind": "audio", "file_id": audio_file_id})
+    body = json.dumps({
+        "type": job_type, "prompt": prompt,
+        "request_id": request_id, "references": references,
+    }).encode()
+    for attempt in range(MAX_SUBMIT_ATTEMPTS):
+        req = urllib.request.Request(
+            f"https://{WEBHOOK_HOST}/jobs", data=body, method="POST",
+            headers={"Content-Type": "application/json",
+                     "Authorization": AUTH_HEADER})
+        try:
+            with opener(req, timeout=60) as r:
+                r.read()
+            return request_id
+        except urllib.error.HTTPError as e:
+            if e.code not in (429, 500, 502, 503) or \
+                    attempt == MAX_SUBMIT_ATTEMPTS - 1:
+                raise            # policy/auth errors: stop, do not evade
+            sleep(min(2 ** attempt * 5, 30))
+    raise RuntimeError("unreachable")
+    # Ambiguous failure (timeout after the service may have accepted):
+    # do NOT blindly resubmit unless the service dedupes by request_id —
+    # reconcile by polling the index for this request_id first.
 
-def wait_for_result(request_id: str, drive_download, timeout_s=1800):
-    deadline = time.time() + timeout_s
-    while time.time() < deadline:
+def wait_for_result(request_id, drive_download, timeout_s=1800,
+                    sleep=time.sleep, clock=time.time):
+    deadline = clock() + timeout_s
+    while clock() < deadline:
         index = json.loads(drive_download(INDEX_FILE_ID))
         job = index.get("jobs", {}).get(request_id)
         if job and job["status"] == "done":
             return drive_download(job["file_id"])
         if job and job["status"] == "error":
             raise RuntimeError(job.get("error", "generation failed"))
-        time.sleep(30)
-    raise TimeoutError("job acknowledged but never indexed — check service-side Drive access")
+        sleep(30)
+    raise TimeoutError("job acknowledged but never indexed — check "
+                       "service-side Drive access")
+```
+
+Talking-reel audio route (post-production variant — the exact voice track
+is muxed deliberately, then verified; a prompt alone guarantees nothing):
+
+```bash
+# Deliberate mix: exact voice track + lowered music, video length kept.
+ffmpeg -i generated-muted.mp4 -i approved-voice.mp3 -i music.mp3 \
+  -filter_complex "[2:a]volume=0.2[m];[1:a][m]amix=inputs=2:duration=first:dropout_transition=0[a]" \
+  -map 0:v -map "[a]" -c:v copy -c:a aac talking-reel.mp4
+# Verify: streams, duration vs the voice file, loudness, and a transcript
+# of the extracted audio compared with the approved script.
+ffprobe -v error -show_entries stream=codec_type,width,height \
+  -of csv=p=0 talking-reel.mp4
+ffprobe -v error -show_entries format=duration -of csv=p=0 approved-voice.mp3
+ffprobe -v error -show_entries format=duration -of csv=p=0 talking-reel.mp4
 ```
 
 Route 3 claim sketch:
@@ -175,9 +251,39 @@ def claim_one(gateway_call):
     job = gateway_call("POST", "/v1/renderer/claim", {})
     if not job:
         return None            # empty queue: stay silent
-    # download ordered reference inputs, render, heartbeat, then upload
-    # the result in 8 MiB chunks; on failure call the gateway fail endpoint.
+    # download ordered reference inputs, render with heartbeats and a hard
+    # render timeout, then upload the result in 8 MiB chunks; on failure
+    # call the gateway fail endpoint. One job per run; bounded retries.
     return job["id"]
+```
+
+Mock tests (fake opener; no network, no credits spent):
+
+```python
+# test_video_mocks.py — submit() in scope.
+import io, json
+
+class FakeResponse(io.BytesIO):
+    def __enter__(self): return self
+    def __exit__(self, *a): self.close()
+
+seen = {}
+def opener(req, timeout):
+    seen["body"] = json.loads(req.data)
+    seen["auth"] = req.headers.get("Authorization")
+    return FakeResponse(b"{}")
+
+rid = submit("video", "market walk, handheld, normal speed",
+             reference_file_ids=["YOUR_REF_FILE_ID"],
+             audio_file_id="YOUR_VOICE_FILE_ID",
+             opener=opener, sleep=lambda s: None)
+assert seen["body"]["request_id"] == rid
+assert {"kind": "image", "file_id": "YOUR_REF_FILE_ID"} in \
+    seen["body"]["references"]
+assert {"kind": "audio", "file_id": "YOUR_VOICE_FILE_ID"} in \
+    seen["body"]["references"]
+assert seen["auth"] == "Bearer YOUR_WEBHOOK_TOKEN"  # header really sent
+print("mock tests passed")
 ```
 
 ## Permissions, external services, side effects, expected costs
@@ -199,16 +305,18 @@ def claim_one(gateway_call):
 Input (route 1):
 
 ```json
-{"type": "video", "prompt": "character walks through a morning market, handheld phone video, normal speed, candid", "request_id": "abc123"}
+{"type": "video", "prompt": "character walks through a morning market, handheld phone video, normal speed, candid", "request_id": "abc123", "references": [{"kind": "image", "file_id": "YOUR_REF_FILE_ID"}]}
 ```
 
 Output: after polling, `index.json` shows
 `{"jobs": {"abc123": {"status": "done", "file_id": "YOUR_FILE_ID"}}}` and the
 agent downloads an MP4, frame-checks it, and reports the local path.
 
-Input (talking reel): approved voice MP3 + prompt "present this product to
-camera, use the attached voice audio exactly, perfect lip sync, light music
-under". Output: vertical MP4 with the original voice track intact.
+Input (talking reel): approved voice MP3 submitted as an explicit audio
+reference to an audio-conditioned route, or muxed in post-production.
+Output: vertical MP4 whose extracted audio verifies against the approved
+voice file (duration/transcript/loudness) — not merely a prompt claiming
+the voice was preserved.
 
 ## Limitations
 
@@ -224,11 +332,23 @@ under". Output: vertical MP4 with the original voice track intact.
   middle, and end.
 - A 1-minute poller is not real-time. If a job needs instant pickup, this
   architecture is the wrong one.
-- Exact webhook paths, index schema, and gateway endpoint names above are
-  the shapes from one working setup; adapt them to your services and mark
-  anything you have not run as untested.
+- Exact webhook paths, index schema, reference shapes, and gateway
+  endpoint names above are the shapes from one working setup; adapt them
+  to your provider's documented upload/auth contract and mark anything you
+  have not run as an untested skeleton.
+- A text prompt cannot guarantee exact audio/lip sync; only an
+  audio-conditioned input or post-production mux, verified on the output,
+  supports that claim. Reference images, music, and voices need rights/
+  consent; retries, spend, and timeouts are bounded per job.
 
 ## How it was tested
+
+Evidence status: author-reported production experience (December 2026) for
+the three routes below. The reference-bearing submission body, real auth
+header, idempotency/retry bounds, and audio-verification steps above were
+revised on 2026-12-17 after review and are covered by the mock tests in
+this file; as written the client is a tested-shape skeleton, not
+live-verified against any specific provider.
 
 - Route 1: test image verified end to end (submit → index poll → download);
   talking-reel method verified with a product reel judged clearly better

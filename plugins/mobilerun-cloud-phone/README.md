@@ -41,14 +41,21 @@ CONNECT BY LOGIN, NOT BY PASTED KEY
   * revoke_url: https://cloud.mobilerun.ai/api/auth/oauth2/revoke
   * token_endpoint_auth_method: none (public client, PKCE, dynamic
     client registration — I do not create an app or copy a client secret)
-  * scopes: openid profile email offline_access
+  * scopes: only what discovery says the MCP resource requires — start
+    minimal (openid profile email); add offline_access (persistent /
+    refresh access) only with my explicit consent for persistent access,
+    and tell me how to revoke it
   * api_hosts: ["cloud.mobilerun.ai", "api.mobilerun.ai"]
 - Send me the secure connect link. I will log in and approve in the
   browser. Never ask me to paste an API key or password in chat.
-- These endpoints come from Mobilerun's OAuth discovery documents
-  (/.well-known/oauth-protected-resource/api/mcp and
-  /.well-known/oauth-authorization-server). Re-check discovery if a
-  connect attempt fails; do not guess endpoints.
+- DISCOVER, do not hard-code: fetch the OAuth protected-resource metadata
+  for the MCP resource and the authorization-server metadata it names,
+  verify the issuer and that authorize/token/registration/revoke endpoints
+  are HTTPS on the expected host, and request only the scopes the metadata
+  and the task require. The endpoints in this prompt are the discovered
+  values from December 2026; re-run discovery if a connect attempt fails
+  or values differ — never guess endpoints, and never accept a discovery
+  document that redirects credentials to an unexpected host.
 - API-key alternative, only if OAuth is unavailable: a Mobilerun cloud key
   (dr_sk_...) from the dashboard API Keys tab, Bearer auth, host
   api.mobilerun.ai, submitted through the secure link — still never in chat.
@@ -69,6 +76,11 @@ DEVICE DISCIPLINE
 WHAT THE PHONE IS FOR
 - App-only actions the APIs cannot do: creating/adding Instagram
   highlights, pin-to-profile, in-app privacy/archive settings, and similar.
+- The cloud phone must never bypass restrictions: not account blocks,
+  rate limits, declined permissions/approvals, messaging eligibility,
+  safety systems, or 2FA. If the app says no, the answer is no on the
+  phone too. Disclose automation and honour opt-out in anything the phone
+  sends; start public/sensitive actions in dry-run/manual-approval mode.
 - Keep "save story to archive" on in the app so stories accumulate between
   sessions; the weekly batch only tops up highlights from the archive.
 - Everything an API/connector can do stays on the API route. The phone is
@@ -77,18 +89,23 @@ WHAT THE PHONE IS FOR
 VERIFY BEFORE CLAIMING
 - After connecting, do a harmless read first (list devices, note state)
   before any device action.
+- Wrap every session in try/finally: the device is stopped after success,
+  failure, AND timeout. Confirm the stopped state by reading it back; if
+  stopping fails, report that loudly at once (minutes are burning) and
+  keep retrying/alerting — never silently leave a device running.
 - After a session, confirm the device is stopped and report what was done
-  on it, item by item.
+  on it, item by item, with approximate minutes used.
 ```
 
 ## Step-by-step setup
 
 1. **Create the Mobilerun account** and one persistent cloud Android device.
    Install the apps you need and log into them yourself.
-2. **Check OAuth discovery** (or trust the endpoints above and re-check on
-   failure): protected-resource metadata names the resource and
-   authorization server; authorization-server metadata names the authorize,
-   token, registration, and revoke endpoints and supported scopes.
+2. **Run OAuth metadata discovery**: fetch protected-resource metadata for
+   the MCP resource, follow it to the authorization-server metadata, and
+   verify issuer + HTTPS endpoints on the expected host before registering
+   anything. Request only necessary scopes; `offline_access` (persistent
+   access) needs explicit owner consent and a known revoke path.
 3. **Register the custom connector** with the OAuth details in the prompt
    and send the owner the secure connect link.
 4. **Owner logs in and approves** in the browser. No key is copied anywhere.
@@ -103,7 +120,9 @@ VERIFY BEFORE CLAIMING
 
 ## Sanitised example code
 
-Connector registration (the values your agent's credential flow needs):
+Connector registration (values from OAuth discovery — re-discover and
+verify issuer/endpoints/scopes for your account; add `offline_access` only
+with explicit consent for persistent access):
 
 ```json
 {
@@ -115,35 +134,105 @@ Connector registration (the values your agent's credential flow needs):
   "registration_url": "https://cloud.mobilerun.ai/api/auth/oauth2/register",
   "revoke_url": "https://cloud.mobilerun.ai/api/auth/oauth2/revoke",
   "token_endpoint_auth_method": "none",
-  "scopes": "openid profile email offline_access",
+  "scopes": "openid profile email",
   "resource": "https://cloud.mobilerun.ai/api/mcp",
   "api_hosts": ["cloud.mobilerun.ai", "api.mobilerun.ai"]
 }
 ```
 
 MCP client sketch (tool names come from the server's live tool list —
-discover them, do not hard-code from memory):
+discover them, do not hard-code from memory). The session wrapper is the
+point: cleanup in `finally`, stopped state confirmed, stop failures
+reported, never swallowed:
 
 ```python
 #!/usr/bin/env python3
-"""Mobilerun MCP helper sketch. OAuth token lives in the vault."""
-# 1. list-tools on https://cloud.mobilerun.ai/api/mcp with the vault
-#    Bearer surrogate; cache the tool schemas you actually use.
-# 2. Harmless read first: list devices, report name + state.
-# 3. Session pattern, always in this order:
-#      resume(device) -> batch of app-only tasks -> stop(device)
-#    Wrap in try/finally so a failed task still stops the device.
-# 4. Report approximate minutes used; balance itself may only be visible
-#    in the Mobilerun dashboard (no billing tool assumed).
+"""Mobilerun session wrapper sketch. OAuth token lives in the vault;
+client.* are the MCP tools you discovered from the live tool list."""
+import time
+
+def run_session(client, device_id, tasks, timeout_s=900,
+                clock=time.time, sleep=time.sleep):
+    """Resume -> batched app-only tasks -> stop, whatever happens.
+    Returns a report dict; raises only after cleanup has been attempted."""
+    started = clock()
+    report = {"done": [], "failed": [], "stopped": False,
+              "stop_error": None}
+    client.resume_device(device_id)
+    try:
+        for name, task in tasks:
+            if clock() - started > timeout_s:
+                report["failed"].append((name, "session timeout"))
+                break
+            try:
+                task(client, device_id)
+                report["done"].append(name)
+            except Exception as e:      # one task failing stops nothing
+                report["failed"].append((name, str(e)[:200]))
+    finally:
+        # Cleanup after success, failure, and timeout alike.
+        try:
+            client.stop_device(device_id)
+        except Exception as e:
+            report["stop_error"] = str(e)[:200]
+        # Confirm stopped by reading state back; do not assume.
+        for _ in range(12):
+            state = client.get_device(device_id).get("state")
+            if state in ("stopped", "ready", "off"):
+                report["stopped"] = True
+                break
+            sleep(5)
+        if not report["stopped"]:
+            # Loud, immediate: metered minutes may still be burning.
+            report["stop_error"] = (report["stop_error"] or
+                                    "device not confirmed stopped")
+    report["minutes_approx"] = round((clock() - started) / 60, 1)
+    if report["stop_error"]:
+        print("URGENT: stop problem:", report["stop_error"],
+              "— check the dashboard and stop the device manually")
+    return report
+# Harmless read first after connecting: list devices, report name + state,
+# create/reset/release nothing. Balance may only be visible in the
+# dashboard (no billing tool assumed); report minutes as approximate.
 ```
 
-API-key alternative (headless/CI only):
+Mock tests (fake client; no device, no minutes spent):
+
+```python
+# test_mobilerun_mocks.py — run_session in scope.
+class FakeClient:
+    def __init__(self, stop_fails=False):
+        self.calls, self.stop_fails = [], stop_fails
+    def resume_device(self, d): self.calls.append("resume")
+    def stop_device(self, d):
+        self.calls.append("stop")
+        if self.stop_fails: raise RuntimeError("stop refused")
+    def get_device(self, d):
+        return {"state": "running" if self.stop_fails else "stopped"}
+
+# Task failure still stops the device (try/finally).
+c = FakeClient()
+def boom(client, d): raise RuntimeError("app crashed")
+r = run_session(c, "dev-1", [("highlights", boom)],
+                sleep=lambda s: None)
+assert c.calls == ["resume", "stop"] and r["stopped"] and r["failed"]
+
+# Stop failure is confirmed-by-readback and reported, never swallowed.
+c = FakeClient(stop_fails=True)
+r = run_session(c, "dev-1", [("noop", lambda client, d: None)],
+                sleep=lambda s: None)
+assert not r["stopped"] and r["stop_error"]
+print("mock tests passed")
+```
+
+API-key alternative (headless/CI only; untested as written — verify with a
+harmless read first, and prefer OAuth):
 
 ```bash
-# Key created in the Mobilerun dashboard API Keys tab, starts with dr_sk_,
-# submitted through the agent's secure link, Bearer auth:
+# Key created in the Mobilerun dashboard API Keys tab, submitted through
+# the agent's secure link, sent as a Bearer header (placeholder shown):
 curl https://api.mobilerun.ai/v1/devices \
-  -H "Authorization: Bearer YOUR_API_KEY"
+  -H "Authorization: Bearer YOUR_MOBILERUN_API_KEY"
 ```
 
 ## Permissions, external services, side effects, expected costs
@@ -173,8 +262,14 @@ device, currently stopped; no device created, reset, or released.
 
 ## Limitations
 
-- OAuth endpoints and scopes are provider-controlled; re-run discovery if
-  connection fails instead of guessing.
+- OAuth endpoints and scopes are provider-controlled; discover metadata,
+  verify issuer/HTTPS host, request minimal scopes, and re-run discovery
+  if connection fails instead of guessing. Persistent access
+  (`offline_access`) needs explicit consent and a revoke path.
+- A session that fails to stop burns metered minutes: `try/finally`
+  cleanup, read-back confirmation, and loud stop-failure reporting are
+  mandatory, and the phone never bypasses blocks, limits, eligibility,
+  approvals, or 2FA.
 - There may be no billing/balance tool in the MCP surface; minute usage can
   be approximate and the dashboard is the source of truth.
 - App-only really means app-only: if an API route exists, use it. Phone
@@ -187,6 +282,14 @@ device, currently stopped; no device created, reset, or released.
   your own phone's: revoke/rotate if anything looks off.
 
 ## How it was tested
+
+Evidence status: author-reported production experience (December 2026) for
+the OAuth connection and batched highlight session below. The
+`try/finally` session wrapper, stop confirmation/reporting, discovery and
+minimal-scope rules above were revised on 2026-12-17 after review and are
+covered by the mock tests in this file; the wrapper as written is not
+live-verified against a real device. The API-key alternative remains
+untested as written.
 
 - OAuth discovery documents fetched and read before registration
   (protected-resource + authorization-server metadata); connector registered

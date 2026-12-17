@@ -40,26 +40,48 @@ ONE BOT + ONE CONNECTOR PER PERSONA
   ~/workspace/custom-connectors/custom.telegram-<persona>/bin/bot.py
   taking <method> '<json-params>' and printing the JSON result.
 
-CRITICAL BUG — READ BEFORE DEBUGGING A 404
+CRITICAL BUG — READ BEFORE DEBUGGING A 404 (scoped to the tested runtime)
 - Build the request URL with the UNQUOTED vault surrogate:
   https://api.telegram.org/bot<surrogate>/getMe
 - If your vault helper URL-quotes the surrogate (hsurr%3A... instead of
   hsurr:...), the egress proxy does not swap in the real token, Telegram
   receives a nonsense bot name, and every call returns 404 "Not Found" —
-  with a completely valid token. A 404 here usually means quoting, not a
-  bad token. Verify with getMe before blaming the token or asking me to
-  re-enter it.
+  with a completely valid token. This workaround is scoped to the tested
+  runtime (a Muse-style vault surrogate + egress proxy, December 2026);
+  other runtimes may not have surrogates at all. A 404 is NOT always a
+  quoting error: it can also be a wrong method name, a revoked/wrong
+  token, or a malformed URL. Diagnose in order — check the method name
+  against the official Bot API docs, check the URL shape (surrogate
+  unquoted, no double slash), then verify with getMe — before blaming the
+  token or asking me to re-enter it.
 
 WATCHERS
 - One scheduled watcher per persona, every minute, each with its own state
   file holding its getUpdates offset. Advance the offset only after that
   persona's messages are handled.
+- ONE LOCK/LEASE PER PERSONA, held for the whole run including any
+  adaptive re-check loop: a 1-minute scheduler WILL overlap a 4-minute
+  adaptive run. The second run must see the lock and exit silently.
+  (Single machine: an flock lockfile. Multiple machines: a lease with
+  expiry in shared storage — a stale lease must expire, not deadlock.)
+- State writes are atomic: write a temp file, fsync, os.replace over the
+  state file. Never write state in place; a crash mid-write must not
+  corrupt the offset.
 - Stay silent when there is nothing new. Inside a run, during a live fast
   conversation, re-check every 10-15 seconds for up to about 4 minutes,
   bounded well inside the run timeout; then let the next minute take over.
-- On a rate-limit response, respect the retry delay and leave the offset
-  unchanged. On a watcher timeout, check what was actually sent before
-  sending again — never duplicate a reply.
+- Handle API errors explicitly: on 429, wait parameters.retry_after
+  seconds (bounded, with jitter) and leave the offset unchanged; on
+  401/403 (bad/revoked token, bot blocked/kicked) stop that persona and
+  alert me instead of retrying in a loop; on transient 5xx/network
+  errors, bounded retries with backoff, offset unchanged.
+- Residual crash window (documented, not hidden): if the process crashes
+  after sendMessage succeeds but before the offset is persisted, the
+  update replays and a duplicate reply is possible — the Bot API offers
+  no idempotency key to eliminate this. Mitigate with a sent-log keyed by
+  update_id checked before replying, and reconcile after a crash by
+  checking recent sent messages before re-replying. On a watcher timeout,
+  check what was actually sent before sending again.
 
 GROUP VISIBILITY — VERIFY, DO NOT ASSUME
 - In @BotFather, enable Bot-to-Bot Communication Mode for every persona bot
@@ -77,13 +99,21 @@ DISTINCT PERSONAS — NEVER ONE CONTROLLER
 - Before replying in a group, read the latest messages including the other
   personas' replies (or a shared sent-log if the platform does not deliver
   bot-to-bot messages). Reply from a different angle: a new reaction,
-  question, or detail — never restate a sister persona's line.
+  question, or detail — never restate another persona's line.
 - If the only reply available would repeat another persona, send only a
   reaction or sticker, or stay silent. Silence reads as a real person
   choosing not to pile on.
-- Cap persona-to-persona replies: a persona answers another persona only
-  sometimes, chains end after a short exchange, and the next human message
-  starts fresh. Stagger replies; do not fire all personas at once.
+- HARD bot-to-bot loop limits, enforced in code/state, not just prompt:
+  at most 2 persona-to-persona replies per thread between human messages
+  (counter in state, reset by a human message), a cooldown between
+  persona replies, and a per-run reply cap. When a limit is hit, personas
+  stay silent until a human speaks. Stagger replies; do not fire all
+  personas at once.
+- DISCLOSE fictional AI personas: each bot's profile/description states it
+  is a fictional AI character, and personas never claim to be a real
+  person. Honour opt-out: anyone who asks a persona to stop contacting
+  them is recorded and not messaged again. Stored chat IDs/names/logs are
+  personal data — minimise, restrict state-file access, expire logs.
 - Vary shape across personas and turns: mix short and longer messages,
   reactions, and stickers instead of identical formats.
 - Keep shared facts shared and private knowledge separate: a persona must
@@ -164,22 +194,115 @@ if __name__ == "__main__":
     print(json.dumps(call(method, params), ensure_ascii=False))
 ```
 
-Watcher state sketch:
+Watcher state sketch (offset plus loop-limit counters; no secrets):
 
 ```json
-{"offset": 0, "last_handled_update_id": 0}
+{"offset": 0, "last_handled_update_id": 0,
+ "persona_replies_since_human": 0, "sent_update_ids": []}
 ```
 
 ```python
-# One watcher run for one persona:
-updates = call("getUpdates", {"offset": state["offset"], "timeout": 0})
-for update in updates.get("result", []):
-    handle(update)                       # reply rules live here
-    state["offset"] = update["update_id"] + 1
-    save_state(state)                    # advance only after handling
-# If a live conversation is detected, loop with 10-15s re-checks for up to
-# ~4 minutes, bounded inside the run timeout.
+import fcntl, json, os, time
+
+MAX_PERSONA_CHAIN = 2          # hard bot-to-bot loop limit per thread
+MAX_RETRIES = 3                # bounded retries for transient errors
+
+def save_state_atomic(path, state):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f); f.flush(); os.fsync(f.fileno())
+    os.replace(tmp, path)      # atomic: crash never corrupts state
+
+def call_with_retry(call, method, params, sleep=time.sleep):
+    """Handle ok:false explicitly. 429 -> wait retry_after (bounded).
+    401/403 -> raise (stop persona, alert owner). Transient -> backoff."""
+    for attempt in range(MAX_RETRIES):
+        result = call(method, params)
+        if result.get("ok"):
+            return result
+        code = result.get("error_code")
+        if code == 429:
+            wait = min(result.get("parameters", {}).get("retry_after", 5), 120)
+            sleep(wait)
+            continue
+        if code in (401, 403):
+            raise PermissionError(f"Telegram {code}: stop persona, alert owner")
+        sleep(min(2 ** attempt, 30))
+    raise RuntimeError(f"{method} failed after {MAX_RETRIES} attempts")
+
+def run_watcher(persona, state_path, lock_path, handle):
+    """One run for one persona, under that persona's lock. A second
+    overlapping run (1-min scheduler vs 4-min adaptive loop) exits."""
+    lock_file = open(lock_path, "w")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return "another run holds the lock; exiting"
+    try:
+        state = json.load(open(state_path)) if os.path.exists(state_path) \
+            else {"offset": 0, "persona_replies_since_human": 0,
+                  "sent_update_ids": []}
+        updates = call_with_retry(
+            call, "getUpdates", {"offset": state["offset"], "timeout": 0})
+        for update in updates.get("result", []):
+            uid = update["update_id"]
+            if uid in state["sent_update_ids"]:
+                pass           # replay after crash: already replied, skip
+            else:
+                handle(update, state)   # enforces MAX_PERSONA_CHAIN etc.
+                state["sent_update_ids"] = \
+                    (state["sent_update_ids"] + [uid])[-200:]
+            state["offset"] = uid + 1
+            save_state_atomic(state_path, state)
+        return "ok"
+    finally:
+        fcntl.flock(lock_file, fcntl.LOCK_UN)
+        lock_file.close()
+# Adaptive re-checks (10-15s for up to ~4 min during live chat) happen
+# INSIDE run_watcher while the lock is held, bounded by the run timeout.
+# Residual window: crash after sendMessage but before save_state_atomic
+# replays the update; sent_update_ids + checking recent sent messages
+# (reconciliation) is the mitigation — the Bot API has no idempotency key,
+# so exactly-once replies cannot be promised.
 ```
+
+Mock tests (fakes only):
+
+```python
+# test_watcher_mocks.py — functions above in scope; fake call/sleep.
+import json, os, tempfile
+
+# retry_after is honoured, then the call succeeds.
+waits, calls = [], {"n": 0}
+def flaky(method, params):
+    calls["n"] += 1
+    if calls["n"] == 1:
+        return {"ok": False, "error_code": 429,
+                "parameters": {"retry_after": 7}}
+    return {"ok": True, "result": []}
+assert call_with_retry(flaky, "getUpdates", {}, sleep=waits.append)["ok"]
+assert waits == [7]
+
+# 401 stops immediately instead of looping.
+try:
+    call_with_retry(lambda m, p: {"ok": False, "error_code": 401},
+                    "getMe", {}, sleep=lambda s: None)
+    raise AssertionError("should have raised")
+except PermissionError:
+    pass
+
+# Atomic state write leaves valid JSON and no temp file.
+with tempfile.TemporaryDirectory() as d:
+    path = os.path.join(d, "state.json")
+    save_state_atomic(path, {"offset": 42})
+    assert json.load(open(path)) == {"offset": 42}
+    assert not os.path.exists(path + ".tmp")
+print("mock tests passed")
+```
+
+Overlapping-run test to add in your harness: hold the persona lock in one
+process/thread, start `run_watcher` again, and assert it returns
+"another run holds the lock" without calling `getUpdates`.
 
 ## Permissions, external services, side effects, expected costs
 
@@ -223,9 +346,22 @@ angle, staggered; a persona with nothing new to add reacts or stays silent.
   guarantee. Without the check-what-others-said rule, personas converge on
   the same line and the single-controller setup becomes obvious.
 - Keep personas clearly fictional/consented characters; do not impersonate
-  real people.
+  real people. Disclose in each bot's profile that it is a fictional AI
+  persona, honour opt-out, and enforce hard bot-to-bot loop limits in code.
+- A crash between sending and offset persistence can replay a reply
+  (at-least-once, no idempotency key); sent-log + reconciliation mitigates
+  but does not eliminate it. Chat IDs/names/logs in state are personal
+  data: minimise, restrict access, set retention/deletion.
 
 ## How it was tested
+
+Evidence status: author-reported production experience (December 2026) for
+the persona/watcher behaviour below. The lock/lease, atomic state writes,
+API-error handling, loop limits, and disclosure rules above were revised
+on 2026-12-17 after review and are covered by the mock tests in this file;
+the revised code as written is not live-verified. The surrogate/404
+workaround is scoped to the tested vault-surrogate runtime — re-check the
+official Telegram Bot API docs for method names and error semantics.
 
 - Three persona bots connected via separate secure links; each verified with
   `getMe` + `getUpdates` + `sendMessage`.
