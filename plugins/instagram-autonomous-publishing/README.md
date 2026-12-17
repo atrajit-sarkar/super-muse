@@ -13,7 +13,11 @@ post" when it actually posted twice).
 ## Supported agent / platform and prerequisites
 
 - An agent with a scheduler (cron-like, 1-minute minimum interval in the
-  reference setup), a workspace filesystem, and browser access as a fallback.
+  reference setup), a workspace filesystem, and browser access for
+  unrelated actions that are independently authorized and eligible and
+  that a connector genuinely cannot express (never as a way around a
+  block, declined permission, rate limit, approval, eligibility rule, or
+  safety restriction).
 - An Instagram professional/creator account you own or are authorized to run.
 - One or more publishing routes, in preference order:
   1. Your own gateway in front of the Meta Graph API (a Worker holding the
@@ -23,12 +27,17 @@ post" when it actually posted twice).
      capability: if Graph publishing is blocked, messaging may continue only
      where it is unrelated, independently authorized, and itself eligible —
      never as a way to perform the blocked publishing action.
-  4. The browser, only for actions a connector genuinely cannot express.
-     It must never be used to circumvent a declined permission, access
-     block, rate limit, approval card, messaging-eligibility rule, or
-     safety restriction — those are stops, not routing problems.
-  5. A cloud phone for app-only actions such as highlights (see the
-     mobilerun-cloud-phone plug-in).
+  4. The browser, only for unrelated actions that are independently
+     authorized and eligible in their own right and that a connector
+     genuinely cannot express. It must never be used to perform the same
+     action that was blocked or found ineligible, or to circumvent a
+     declined permission, access block, rate limit, approval card,
+     messaging-eligibility rule, or safety restriction — those are
+     stops, not routing problems.
+  5. A cloud phone for unrelated, independently authorized and eligible
+     app-only actions such as highlights (see the mobilerun-cloud-phone
+     plug-in) — likewise never to perform a blocked or ineligible action
+     through another route.
 - `ffmpeg`/`ffprobe` for reel preparation and verification.
 - Explicit standing authorization from the account owner: which account,
   which formats, what cadence, what content rules. Autonomy inside that
@@ -43,12 +52,17 @@ anything outside it (new format, collaborator invite, sponsored post, or a
 post I asked to see first).
 
 ROUTING
-- Gateway/connector first; browser only when the connector cannot express
-  the action. Browser fallback must NOT circumvent declined permissions,
-  access blocks, rate limits, user approvals, platform messaging
-  eligibility, or safety restrictions. If a route says no for one of those
-  reasons, stop, record it, and tell me — do not try another route to get
-  the same action through. A webhook only notifies; it does not publish.
+- Gateway/connector first; browser only for an unrelated action that is
+  independently authorized and eligible in its own right and that the
+  connector cannot express. No route change may circumvent declined
+  permissions, access blocks, rate limits, user approvals, platform
+  messaging eligibility, or safety restrictions. If a route says no for
+  one of those reasons, stop that action, record it, and tell me — do
+  not try the browser, a queue worker, the Messages connector, a cloud
+  phone, or any other route to get the same blocked or ineligible action
+  through. Only unrelated authorized reads/actions that are eligible in
+  their own right may continue. A webhook only notifies; it does not
+  publish.
 - If the Meta app token dies (403 / "API access blocked"), STOP the blocked
   action, alert me once, and wait for the token/access to be re-authorized
   or fixed. Do not keep retrying the dead token, and never use the browser,
@@ -65,11 +79,18 @@ QUEUES, NOT AD-HOC POSTS
 - Probe a queue with a listing that succeeds when empty (find ... -name
   '*.json'), never a shell glob. Empty queue = silent success.
 - Always enqueue stories through the story queue, never post them directly.
-- If a worker crashes after claiming a job, an abandoned
-  `*.json.claimed-<pid>` file can remain. Recover it by holding and
-  reconciling it against the ledger and live grid (see
-  `recover_abandoned_claims` below) — never blindly rename it back to the
-  queue or republish it, because the crashed run may already have posted.
+- Claiming a job atomically renames it to
+  `*.json.claimed-<claimed_at_epoch>-<worker_id>`: the fresh claim
+  timestamp embedded in the name is the lease (file mtime is meaningless
+  here — renaming an old queued file does not refresh it, so mtime must
+  never be used to judge claim age). Renew the lease before it expires
+  during any long operation. If a worker crashes, an abandoned claimed
+  file can remain; recover it only after its lease has expired, by
+  atomically taking ownership of it and then holding/reconciling it
+  against the ledger and live grid (see `recover_abandoned_claims`
+  below) — never touch a claim whose lease is still valid, and never
+  blindly rename an expired claim back to the queue or republish it,
+  because the crashed run may already have posted.
 - When you create a photo yourself for the account, enqueue it right away;
   I should not have to tell you to post it.
 
@@ -108,9 +129,12 @@ DM WATCH
   when there is something new, stay silent when there is not.
 - Only message eligible chats: people who messaged the account first and
   are inside the platform's messaging window, who have not opted out, and
-  whom the account is permitted to contact. Honour consent/opt-out
+  whom the account is permitted to contact. No prior inbound message /
+  no eligible chat means no sending through ANY route — gateway,
+  connector, browser, queue, or cloud phone. Honour consent/opt-out
   immediately and permanently; never move to the browser or another route
-  to reach an ineligible or opted-out chat.
+  to reach an ineligible or opted-out chat. Unrelated authorized reads
+  may continue.
 - Disclose that replies are automated where the platform provides a label
   or in the account bio/first reply, so senders are not misled.
 - Private DM content and voice notes go to external processors
@@ -123,10 +147,12 @@ DM WATCH
   10-15 seconds for up to about 4 minutes; the scheduler itself cannot fire
   faster than 1 minute.
 - If the connector send is denied for permission/eligibility/safety
-  reasons, stop — do not fall back to the browser to circumvent it. Browser
-  use is only for a capability the connector lacks, with the same
-  eligibility and consent rules. If rate-limited, note it and back off for
-  the stated delay; do not hammer or switch routes to evade the limit.
+  reasons, stop that send — do not use the browser or any other route to
+  perform it. Browser use is only for an unrelated, independently
+  authorized and eligible action that the connector cannot express, under
+  the same eligibility and consent rules. If rate-limited, note it and
+  back off for the stated delay; do not hammer or switch routes to evade
+  the limit.
 - Voice-note replies are allowed when they fit; on web DM, an attached mp3
   can deliver as a voice message (verify on your route before relying on it).
 
@@ -140,7 +166,11 @@ TREND SCOUT
 
 HIGHLIGHTS
 - The API cannot create highlights or add stories to them (at most a rename
-  may exist — verify on your route). Do not promise otherwise.
+  may exist — verify on your route). Do not promise otherwise. This is a
+  missing capability, not a block: the cloud-phone batch below is only
+  for this unrelated, independently authorized and eligible app-only
+  action, and must never be used to perform some other action that was
+  blocked or found ineligible.
 - Keep "save story to archive" on so stories accumulate, then batch-add
   them to highlights in one short cloud-phone session about weekly, and
   stop the device immediately after (see mobilerun-cloud-phone).
@@ -171,11 +201,15 @@ VERIFY, THEN REPORT
 
 4. **Schedule the workers**: post/story/DP queues every few minutes, DM watch
    every minute, trend scout daily, highlight batch weekly. Each worker:
-   probe → recover any abandoned `.claimed-*` files by hold-and-reconcile
-   (never republish) → take one job → publish → verify live → ledger →
-   move to `done/`; on error/uncertainty → move to `held/` and check the
-   live grid. On 403/access-blocked, stop that action and alert for
-   re-authorization instead of routing around it.
+   probe → recover only lease-expired abandoned
+   `.claimed-<claimed_at_epoch>-<worker_id>` files, atomically taking
+   ownership before hold-and-reconcile (never touch a claim whose lease
+   is still valid, never judge claim age by file mtime, never republish)
+   → claim one job (fresh lease timestamp in the claimed filename; renew
+   it before expiry during long operations) → publish → verify live →
+   ledger → move to `done/`; on error/uncertainty → move to `held/` and
+   check the live grid. On 403/access-blocked, stop that action and alert
+   for re-authorization instead of routing around it.
 5. **Grant schedule-scoped permissions** where your agent platform supports
    them, so routine sends do not need approval cards. Cards themselves are
    system-controlled; a declined or unavailable approval is a stop, not a
@@ -185,15 +219,18 @@ VERIFY, THEN REPORT
 6. **Test in order**: one story, one photo post, one reel (check full-screen
    + audio), one DM reply, one profile-picture change. Then enable autonomy.
 7. **Turn on story archiving** in the app and create the first highlights by
-   hand or cloud phone; afterwards the weekly batch only tops them up.
+   hand or by an authorized cloud-phone session for that app-only action;
+   afterwards the weekly batch only tops them up.
 
 ## Sanitised example code
 
 Queue job and worker sketch. Note what this does **not** promise:
 Instagram publishing here has no idempotency key, so exactly-once delivery
 cannot be guaranteed. The pattern is at-least-once handling plus a
-persistent job ID, an atomic claim, a pre-publication ledger lookup, and
-reconciliation of uncertain outcomes before any retry:
+persistent job ID, an atomic claim carrying a fresh lease timestamp in
+its filename (never file mtime — renaming an old queued file does not
+refresh mtime), a pre-publication ledger lookup, and reconciliation of
+uncertain outcomes before any retry:
 
 ```json
 {"job_id": "9f2c1e-example-uuid", "image": "workspace/character-pics/20260101-070000.png",
@@ -227,15 +264,78 @@ def on_route_blocked(action, status):
             "fallback_allowed": False,
             "unrelated_independent_capabilities_may_continue": True}
 
-def claim(job_path):
-    """Atomic claim: rename is atomic on one filesystem. The loser of two
-    overlapping runs gets FileNotFoundError and must do nothing."""
-    claimed = job_path + f".claimed-{os.getpid()}"
+LEASE_S = 1800  # must exceed the longest publish+verify; renew before expiry
+
+def _worker_id():
+    return f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+
+def claim(job_path, worker_id=None, now=None):
+    """Atomic claim with a fresh lease embedded in the claimed filename:
+    <job>.json.claimed-<claimed_at_epoch>-<worker_id>. Rename is atomic
+    on one filesystem; the loser of two overlapping runs gets
+    FileNotFoundError and must do nothing. The embedded claimed_at —
+    never the file mtime, which renaming an old queued file does not
+    refresh — is what recovery ages the claim by."""
+    claimed_at = int(time.time() if now is None else now)
+    claimed = job_path + f".claimed-{claimed_at}-{worker_id or _worker_id()}"
     try:
         os.rename(job_path, claimed)
     except FileNotFoundError:
         return None
     return claimed
+
+def _lease_started_at(path):
+    """Lease start epoch embedded in a claimed/recovering filename, or
+    None if there is no parseable lease (e.g. a legacy .claimed-<pid>
+    file). A recovering suffix starts a fresh recovery lease. Callers
+    must treat None as 'unknown owner: do not touch', never fall back
+    to mtime."""
+    name = os.path.basename(path)
+    for marker in (".recovering-", ".claimed-"):
+        if marker in name:
+            stamp, sep, _owner = name.rsplit(marker, 1)[1].partition("-")
+            if sep and len(stamp) >= 10 and stamp.isdigit():
+                return int(stamp)
+            return None
+    return None
+
+def renew_claim(current, now=None):
+    """Extend the lease by atomically renaming the claim to a fresh
+    claimed_at (same worker). Returns the new current path, or None if
+    ownership was lost (e.g. recovery took over an expired lease) — in
+    that case the worker must stop and must not publish. Renewal and
+    recovery takeover rename the same source path, so exactly one wins."""
+    folder, name = os.path.split(current)
+    base, sep, rest = name.partition(".claimed-")
+    if not sep or ".recovering-" in name:
+        return None
+    _stamp, _dash, worker = rest.partition("-")
+    renewed_at = int(time.time() if now is None else now)
+    renewed = os.path.join(
+        folder, f"{base}.claimed-{renewed_at}-{worker or _worker_id()}")
+    try:
+        os.rename(current, renewed)
+    except FileNotFoundError:
+        return None
+    return renewed
+
+def take_over_expired_claim(claimed, lease_s=LEASE_S, now=None):
+    """Atomically take ownership of a lease-expired claim BEFORE any
+    reconciliation, by renaming it to a recovery-owned name carrying a
+    fresh recovery lease. Returns the recovery-owned path, or None —
+    and touches nothing — if the lease is still valid (actively owned),
+    unparseable, or another recoverer/worker won the rename race (the
+    loser must exit without reading, moving, or publishing the job)."""
+    now = time.time() if now is None else now
+    started = _lease_started_at(claimed)
+    if started is None or now - started < lease_s:
+        return None                       # active/unknown: never steal
+    recovering = claimed + f".recovering-{int(now)}-{_worker_id()}"
+    try:
+        os.rename(claimed, recovering)
+    except FileNotFoundError:
+        return None                       # lost the takeover race
+    return recovering
 
 def ensure_job_id(path, job):
     if not job.get("job_id"):            # persistent ID, written before use
@@ -264,6 +364,12 @@ def main(publish, is_live_on_grid, ledger_has, append_ledger):
     prior = ledger_has(job["job_id"])    # pre-publication ledger lookup
     if prior:
         finish(current, "done"); return f"already-posted: {prior}"
+
+    # Fresh lease covering publish+verify; renew again before expiry if
+    # either runs long. Lost ownership means recovery owns the job now.
+    current = renew_claim(current)
+    if current is None:
+        return "claim-lost-do-not-publish"
 
     try:
         url = publish(job)
@@ -298,24 +404,32 @@ def reconcile_held(is_live_on_grid, ledger_has, append_ledger):
             finish(held, "done")
 
 def recover_abandoned_claims(is_live_on_grid, ledger_has, append_ledger,
-                             min_age_s=1800, now=None):
-    """Recover *.json.claimed-* files left by a crashed worker.
+                             lease_s=LEASE_S, now=None):
+    """Recover lease-expired *.json.claimed-* files left by a crashed
+    worker. Claim age comes only from the claimed_at lease embedded in
+    the filename, never from mtime (renaming an old queued file does not
+    refresh mtime, so an mtime gate could steal a just-claimed old file).
 
-    Only files older than min_age_s are touched, so a still-running
-    overlapping worker's fresh claim is left alone. Each abandoned claim
-    is reconciled against the ledger/live grid: verified-live jobs are
-    recorded and closed; everything else (including unreadable job files)
-    is moved to held/ for a human decision. This function never publishes
-    and never renames a claim back into the queue — the crashed run may
-    already have posted, so blind republication would duplicate."""
+    A claim whose lease has not expired is actively owned and is left
+    completely untouched, as is a claim with no parseable lease. For an
+    expired claim, ownership is taken atomically (rename to a
+    recovery-owned name) BEFORE the job is read or reconciled; a
+    recoverer that loses that rename race does nothing. Each recovered
+    claim is then reconciled against the ledger/live grid: verified-live
+    jobs are recorded and closed; everything else (including unreadable
+    job files) is moved to held/ for a human decision. This function
+    never publishes and never renames a claim back into the queue — the
+    crashed run may already have posted, so blind republication would
+    duplicate."""
     now = time.time() if now is None else now
     recovered = []
     for claimed in sorted(glob.glob(os.path.join(QUEUE, "*.json.claimed-*"))):
-        if now - os.path.getmtime(claimed) < min_age_s:
-            continue                      # possibly an active worker
+        owned = take_over_expired_claim(claimed, lease_s=lease_s, now=now)
+        if owned is None:
+            continue          # active, unknown-lease, or lost the race
         try:
-            job = json.load(open(claimed))
-            job = ensure_job_id(claimed, job)
+            job = json.load(open(owned))
+            job = ensure_job_id(owned, job)
             url = ledger_has(job["job_id"]) or is_live_on_grid(job)
         except Exception:
             url = None                    # unreadable: hold, do not guess
@@ -323,15 +437,17 @@ def recover_abandoned_claims(is_live_on_grid, ledger_has, append_ledger,
         if url:
             if job is not None and not ledger_has(job["job_id"]):
                 append_ledger(job, url)
-            recovered.append((finish(claimed, "done"), url))
+            recovered.append((finish(owned, "done"), url))
         else:
-            recovered.append((finish(claimed, "held"), None))
+            recovered.append((finish(owned, "held"), None))
     return recovered
 ```
 
 Mock tests (fakes only — never a live account). These cover the reviewed
 failure modes: publish succeeded but raised, overlapping runs, a 403
-access block with no fallback publication, and abandoned-claim recovery:
+access block with no fallback publication, lease-expired abandoned-claim
+recovery, a just-claimed old file whose fresh lease recovery must not
+steal, and atomic takeover contention:
 
 ```python
 # test_queue_mocks.py — run with the worker functions above in scope.
@@ -383,29 +499,79 @@ result, ledger, files = run_case(blocked_publish,
                                  lambda job, url=None: None)
 assert attempts == ["job-1"] and ledger == {} and "held" in result
 
-# 5. Abandoned claim after a crash: old .claimed-* file is held and
-#    reconciled, never republished or renamed back into the queue.
-#    A verified-live abandoned claim is recorded and closed instead.
-import time as _time
+# 5. Lease-expired abandoned claims after a crash: held and reconciled,
+#    never republished or renamed back into the queue; a verified-live
+#    one is recorded and closed instead. Their mtimes are FRESH — only
+#    the expired lease in the filename makes them recoverable. A legacy
+#    .claimed-<pid> file with no lease is left untouched.
+NOW = 1_800_000_000
 with tempfile.TemporaryDirectory() as d:
     QUEUE = d
-    for name, jid in (("001.json.claimed-111", "job-old-held"),
-                      ("002.json.claimed-222", "job-old-live")):
+    expired = NOW - 7200
+    for name, jid in ((f"001.json.claimed-{expired}-worker-a", "job-old-held"),
+                      (f"002.json.claimed-{expired}-worker-b", "job-old-live"),
+                      ("003.json.claimed-111", "job-legacy")):
         with open(os.path.join(d, name), "w") as f:
             json.dump({"job_id": jid, "image": "a.png", "caption": "hi"}, f)
-        old = _time.time() - 7200
-        os.utime(os.path.join(d, name), (old, old))
     ledger = {}
     live = lambda job, url=None: ("https://example.test/p/3/"
                                   if job["job_id"] == "job-old-live"
                                   else None)
     recovered = recover_abandoned_claims(
         live, ledger.get,
-        lambda j, u: ledger.__setitem__(j["job_id"], u))
+        lambda j, u: ledger.__setitem__(j["job_id"], u), now=NOW)
+    assert len(recovered) == 2, recovered
     assert ledger == {"job-old-live": "https://example.test/p/3/"}
-    assert os.listdir(os.path.join(d, "held")) == ["001.json.claimed-111"]
-    assert os.listdir(os.path.join(d, "done")) == ["002.json.claimed-222"]
+    held = os.listdir(os.path.join(d, "held"))
+    done = os.listdir(os.path.join(d, "done"))
+    assert len(held) == 1 and held[0].startswith("001.json.claimed-")
+    assert ".recovering-" in held[0]     # atomic takeover happened first
+    assert len(done) == 1 and done[0].startswith("002.json.claimed-")
+    assert sorted(os.listdir(d)) == ["003.json.claimed-111", "done", "held"]
     assert not [f for f in os.listdir(d) if f.endswith(".json")]
+
+# 6. Regression: an OLD queued file (mtime far in the past) that was JUST
+#    claimed carries a fresh lease, so recovery must leave the active
+#    claim completely untouched — no move, no publish/reconcile, no
+#    ledger entry. (Renaming does not refresh mtime; an mtime-gated
+#    recovery would steal this claim.)
+with tempfile.TemporaryDirectory() as d:
+    QUEUE = d
+    path = os.path.join(d, "001.json")
+    with open(path, "w") as f:
+        json.dump({"job_id": "job-fresh", "image": "a.png",
+                   "caption": "hi"}, f)
+    ancient = NOW - 30 * 24 * 3600
+    os.utime(path, (ancient, ancient))
+    claimed = claim(path, worker_id="worker-a", now=NOW)
+    assert claimed is not None and os.path.exists(claimed)
+    assert os.path.getmtime(claimed) == ancient   # rename kept old mtime
+    ledger, live_calls = {}, []
+    def spy_live(job, url=None):
+        live_calls.append(job["job_id"]); return None
+    recovered = recover_abandoned_claims(
+        spy_live, ledger.get,
+        lambda j, u: ledger.__setitem__(j["job_id"], u), now=NOW + 10)
+    assert recovered == [] and ledger == {} and live_calls == []
+    assert os.listdir(d) == [os.path.basename(claimed)]  # untouched
+
+# 7. Atomic takeover contention: two recoverers race one expired claim;
+#    exactly one takes ownership, the loser gets None and must exit.
+#    An actively owned (unexpired) claim cannot be taken over at all,
+#    and a worker whose expired claim was taken over cannot renew it.
+with tempfile.TemporaryDirectory() as d:
+    QUEUE = d
+    expired_path = os.path.join(
+        d, f"001.json.claimed-{NOW - 7200}-worker-a")
+    open(expired_path, "w").write("{}")
+    owned = take_over_expired_claim(expired_path, now=NOW)
+    assert owned is not None and os.path.exists(owned)
+    assert take_over_expired_claim(expired_path, now=NOW) is None
+    assert renew_claim(expired_path, now=NOW) is None  # ownership lost
+    active_path = os.path.join(d, f"002.json.claimed-{NOW}-worker-b")
+    open(active_path, "w").write("{}")
+    assert take_over_expired_claim(active_path, now=NOW + 10) is None
+    assert os.path.exists(active_path)                 # untouched
 print("mock tests passed")
 ```
 
@@ -445,9 +611,13 @@ does not transfer a licence.
 ## Permissions, external services, side effects, expected costs
 
 - **Permissions:** publish/DM/profile permissions on the account you run;
-  scheduler permissions for the queue workers; browser sign-in as fallback.
+  scheduler permissions for the queue workers; browser sign-in only for
+  unrelated, independently authorized and eligible actions a connector
+  cannot express — never to circumvent a block, declined permission,
+  rate limit, approval, eligibility rule, or safety restriction.
 - **External services:** Meta Graph API / your gateway, Instagram connector
-  and Messages connector, optional cloud phone for highlights.
+  and Messages connector, optional cloud phone only for independently
+  authorized and eligible app-only actions such as highlights.
 - **Side effects:** public posts, stories, DMs sent in the account's voice,
   profile-picture changes. All are visible and some are hard to undo —
   deletion of a duplicate needs owner approval in this pattern.
@@ -469,19 +639,34 @@ advanced, and (if you configured it) one short notification line to the owner.
 ## Limitations
 
 - Likes and re-sharing other people's reels may have no API endpoint; do not
-  promise them. DM sending via a gateway may require an inbound message from
-  that person on record; otherwise use the browser.
-- Tagged song names, highlight creation, and pin-to-profile are app-only.
-  Baked-in audio is the API-route substitute for songs.
+  promise them.
+- DM sending requires an eligible chat: a prior inbound message from that
+  person on record, inside the platform's messaging window, with no
+  opt-out. If there is no prior inbound message or the chat is otherwise
+  ineligible, do not send through ANY route — gateway, connector,
+  browser, queue, or cloud phone. That is an eligibility stop, not a
+  routing problem. Unrelated authorized reads may continue.
+- Tagged song names, highlight creation, and pin-to-profile are app-only;
+  use the app/cloud phone for them only when that action is itself
+  independently authorized and eligible, never to perform a different
+  blocked or ineligible action. Baked-in audio is the API-route
+  substitute for songs.
 - Tokens die. A 403 / "API access blocked" result stops the blocked action
   until access is re-authorized or fixed: alert the owner once, do not
   retry the dead token, and never perform that same action via the
   browser, queues, Messages, or a cloud phone. Unrelated capabilities may
   continue only when independently authorized and eligible in their own
   right.
-- A worker crash can leave an abandoned `*.json.claimed-*` file. Recover
-  it only by age-gated hold-and-reconcile against the ledger/live grid
-  (`recover_abandoned_claims`); never blindly requeue or republish it.
+- A worker crash can leave an abandoned
+  `*.json.claimed-<claimed_at_epoch>-<worker_id>` file. Recover it only
+  after the lease embedded in its filename has expired, atomically
+  taking ownership before hold-and-reconcile against the ledger/live
+  grid (`recover_abandoned_claims`); never recover a claim whose lease
+  is still valid, never judge claim age by file mtime (renaming an old
+  queued file does not refresh it), and never blindly requeue or
+  republish it. A claim file with no parseable lease timestamp (e.g.
+  from an older version) is left untouched by automatic recovery;
+  reconcile it manually only after confirming no worker owns it.
 - Frequent DM polling can hit rate limits; the adaptive in-run loop is a
   compromise, not a push channel.
 - No exactly-once guarantee: without a platform idempotency key, a crash
@@ -501,9 +686,12 @@ advanced, and (if you configured it) one short notification line to the owner.
 Evidence status: the queue/DM/trend/highlight behaviour below is
 author-reported production experience (December 2026). The worker code
 above was revised on 2026-12-17 after review (current-path tracking,
-success-branch verification, atomic claim, job ID, reconciliation) and is
-covered by the mock tests in this file; the revised code as written has
-not been live-verified against a real account. Official references to
+success-branch verification, atomic claim with a fresh lease timestamp
+embedded in the claimed filename and atomic recovery takeover, job ID,
+reconciliation) and is covered by the mock tests in this file, including
+a just-claimed old-mtime file that recovery leaves untouched and an
+expired-lease claim recovered to held/verified-done; the revised code as
+written has not been live-verified against a real account. Official references to
 re-check before use: Meta Graph API / Instagram API documentation for
 publishing, messaging eligibility windows, and rate limits.
 
@@ -520,5 +708,6 @@ publishing, messaging eligibility windows, and rate limits.
   conversation; seen-state prevented duplicate replies.
 - Trend scout run daily; findings (carousels over singles, candid over
   polished, restrained palettes, minimal captions) fed autonomous posts.
-- Highlights: API route checked and found unable to create/add; cloud-phone
-  batch created highlights and enabled story archiving instead.
+- Highlights: API route checked and found unable to create/add; an
+  independently authorized cloud-phone batch for that app-only action
+  created highlights and enabled story archiving.

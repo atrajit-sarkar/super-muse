@@ -23,7 +23,9 @@ escalation rules the most important part of the setup.
   construction — see telegram-multi-bot-personas for the 404 bug), a
   scheduler/watcher, and HTTPS access to `api.telegram.org`.
 - Optional: a transcription service for voice notes (see
-  elevenlabs-voice-gateway) and a voice service for voice replies.
+  elevenlabs-voice-gateway), an external reply-composition service, and a
+  voice service for voice replies. Each external processor that receives
+  private message content needs consent covering that processor (below).
 - The account owner's explicit agreement on identity and scope (below).
 
 ## The exact reusable prompt
@@ -47,12 +49,20 @@ CAPTURE THE CONNECTION
 - Your bot watcher must handle business_connection and business_message
   updates in getUpdates, not only ordinary messages.
 - Save every business_connection update as it arrives: connection id,
-  enabled state, and granted rights (can_reply, can_read_messages,
-  can_manage_stories, delete rights). Persist it to a state file; every
-  reply, typing action, read receipt, and story needs that
-  business_connection_id.
-- Ignore echoes of messages the bot itself sent through the connection.
-  Answering an echo starts a loop with nobody on the other side.
+  enabled state, granted rights (can_reply, can_read_messages,
+  can_manage_stories, delete rights), and the business owner's user id
+  from the connection's user object (business_connection.user.id),
+  persisted as owner_id in the saved connection state. Persist it to a
+  state file; every reply, typing action, read receipt, and story needs
+  that business_connection_id, and direction checks need that owner_id.
+  Official reference: https://core.telegram.org/bots/api#businessconnection
+- Ignore outgoing echoes before any side effect: a Message with
+  sender_business_bot present was sent by a bot on behalf of the business
+  account, and a Message whose from.id equals the persisted owner_id was
+  sent by the account owner. Skip both — no read receipt, transcription,
+  composition, or reply. Answering an echo starts a loop with nobody on
+  the other side, and answering the owner talks over them.
+  Official reference: https://core.telegram.org/bots/api#message
 - Save the chat id and sender from every incoming business message. A bot
   cannot message a chat it never saved, so proactive notes fail without
   that record. Treat saved chat IDs/names as personal data: store the
@@ -69,23 +79,37 @@ CAPTURE THE CONNECTION
   Owner-initiated actions with no incoming update (for example posting a
   story) validate the saved connection separately. A missing/mismatched
   ID, disabled, or under-privileged connection means stop and alert the
-  owner — never act on an unvalidated connection. Skip outgoing/self
-  echoes (is_outgoing, or sender = the account owner) with no side
-  effects. Official references: https://core.telegram.org/bots/api#update
-  and https://core.telegram.org/bots/api#message
+  owner — never act on an unvalidated connection. Then check direction
+  before any side effect: skip the message if sender_business_bot is
+  present (bot-sent on behalf of the account) or if from.id equals the
+  persisted owner_id (owner-sent). FAIL CLOSED when direction cannot be
+  distinguished — saved connection missing owner_id, or message missing
+  from/from.id with no sender_business_bot: no read receipt, no
+  transcription, no composition, no send; alert the owner to repair the
+  saved state instead of guessing. Official references:
+  https://core.telegram.org/bots/api#update,
+  https://core.telegram.org/bots/api#message and
+  https://core.telegram.org/bots/api#businessconnection
 - can_reply is limited: replies are only possible in eligible private
   chats where the person sent an inbound message within the last 24
   hours. Outside that window (or in groups/channels, or after opt-out),
   do not reply through the connection and do not route around the limit.
   Disclose automated replies appropriately and honour opt-out at once.
-- Private messages/voice notes go to external transcription/voice
-  processors only with appropriate consent, enforced in code (a consent
-  check that defaults to "no"), not just a comment; say which processor
-  is used when it is not obvious. Without consent, do not transcribe —
-  acknowledge/escalate instead.
+- Private messages/voice notes go to external processors only with
+  appropriate consent covering EACH processor that receives the content —
+  transcription, reply composition, and voice synthesis alike — enforced
+  in code (consent checks that default to "no"), not just a comment; say
+  which processors are used when it is not obvious. Consent for
+  transcription does not imply consent for composition. Without
+  transcription consent, do not transcribe. Without composition consent,
+  do not call the external composer at all: send only a fixed local
+  acknowledgement placeholder containing no sender content, and escalate
+  to the owner for a manual reply.
 
-REPLY FLOW — seen, typing, then reply
-- Mark EVERY incoming business message as read first, for every type:
+REPLY FLOW — validate and check direction, then seen, typing, reply
+- Only after validation and the direction check above (bot-sent and
+  owner-sent messages skipped, missing identity failed closed), mark
+  EVERY genuinely incoming business message as read first, for every type:
   text, voice, photo, video, emoji, sticker. Use readBusinessMessage with
   the business_connection_id, chat_id, and message_id. The sender watches
   the double tick; do this before anything slow.
@@ -158,11 +182,18 @@ ACTIVITY (only if I asked for it)
 2. **Attach the bot to the account** in the Telegram app's Chat Automation
    settings; grant only the rights you intend (reply, read, stories).
 3. **Capture the `business_connection` update** in the watcher and persist
-   `business-connection.json` (connection id, enabled, rights). No update =
-   not connected yet; toggle automation off/on and re-check.
+   `business-connection.json` (connection id, `owner_id` taken from
+   `business_connection.user.id`, enabled, rights — see
+   https://core.telegram.org/bots/api#businessconnection). No update =
+   not connected yet; toggle automation off/on and re-check. A saved
+   connection without `owner_id` must fail closed, not guess direction.
 4. **Test from a second account you control**: send one message of each type
    (text, voice, photo, sticker/emoji). Verify seen ticks first, then
-   typing, then reply; verify a voice reply arrives as a voice note.
+   typing, then reply; verify a voice reply arrives as a voice note. Also
+   verify a message sent by the owner and a bot-sent message
+   (`sender_business_bot` present, see
+   https://core.telegram.org/bots/api#message) are both ignored with no
+   read receipt or reply.
 5. **Test a story** with `postStory` (correct multipart shape below);
    verify the actual audience from another account — do not assume
    inheritance — and fix the app's story-privacy setting if needed.
@@ -184,9 +215,53 @@ import json, time
 
 # Official shapes: an Update carries business_message (a Message), and the
 # connection ID is nested on that Message — there is no top-level
-# business_connection_id on the update.
+# business_connection_id on the update. A Message sent by a bot on behalf
+# of the business account carries sender_business_bot (a User); a
+# BusinessConnection carries the owner as its user object.
 # https://core.telegram.org/bots/api#update
 # https://core.telegram.org/bots/api#message
+# https://core.telegram.org/bots/api#businessconnection
+
+def _is_id(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+def connection_state_from_update(update):
+    """Build saved state from a business_connection update, persisting the
+    owner id from business_connection.user.id as owner_id. Raises (fail
+    closed) if the connection id or owner id is unavailable, so a state
+    file that cannot distinguish direction is never written."""
+    bc = update.get("business_connection") \
+        if isinstance(update, dict) else None
+    if not isinstance(bc, dict) or not bc.get("id"):
+        raise PermissionError("no business_connection id — not saving")
+    owner = bc.get("user")
+    owner_id = owner.get("id") if isinstance(owner, dict) else None
+    if not _is_id(owner_id):
+        raise PermissionError("business_connection has no user.id — "
+                              "cannot persist owner_id, not saving")
+    return {"id": bc["id"], "owner_id": owner_id,
+            "is_enabled": bool(bc.get("is_enabled")),
+            "rights": bc.get("rights") or {}}
+
+def is_inbound_business_message(msg, conn):
+    """Direction check, before any side effect. Returns False to skip a
+    bot-sent echo (sender_business_bot present on the Message) or an
+    owner-sent message (from.id == persisted owner_id). Raises
+    PermissionError (fail closed) when direction cannot be distinguished:
+    no persisted owner_id, or no from/from.id and no sender_business_bot.
+    """
+    if msg.get("sender_business_bot") is not None:
+        return False
+    owner_id = conn.get("owner_id")
+    if not _is_id(owner_id):
+        raise PermissionError("saved connection has no owner_id — "
+                              "cannot distinguish direction, not acting")
+    sender = msg.get("from")
+    sender_id = sender.get("id") if isinstance(sender, dict) else None
+    if not _is_id(sender_id):
+        raise PermissionError("business message has no from.id — "
+                              "cannot distinguish direction, not acting")
+    return sender_id != owner_id
 
 def _check_enabled_and_rights(conn, required_rights):
     if not conn.get("is_enabled"):
@@ -246,23 +321,33 @@ def message_kind(msg):
 
 def handle_business_message(update, conn, transcribe, compose_reply,
                             opted_out=lambda chat_id: False,
-                            transcription_consent=lambda chat_id, msg: False):
-    """transcription_consent defaults to False: external transcription is
-    gated in code, so a voice note is only sent to a processor when the
-    caller supplies a consent check that returns True for this sender."""
-    msg = update["business_message"]
-    chat_id, message_id = msg["chat"]["id"], msg["message_id"]
+                            transcription_consent=lambda chat_id, msg: False,
+                            composition_consent=lambda chat_id, msg: False):
+    """Both consent checks default to False and are enforced in code.
+    transcription_consent gates sending voice/audio to an external
+    transcriber; composition_consent separately gates sending message
+    content to an external reply composer — consent for one processor
+    does not cover the other. Without composition consent the composer
+    is never called: a fixed local acknowledgement placeholder (no sender
+    content) is sent and the caller escalates to the owner."""
     # Validate first, including can_read_messages (needed for the read
     # receipt) in addition to can_reply. Any failure raises with zero
-    # side effects: no read receipt, no transcription, no reply.
+    # side effects: no read receipt, no transcription, no composition,
+    # no reply.
     bcid = validate_connection(update, conn,
                                ("can_read_messages", "can_reply"))
-    # Skip outgoing/self echoes: answering one loops with nobody there.
-    sender_id = (msg.get("from") or {}).get("id")
-    if msg.get("is_outgoing") or (sender_id is not None and
-                                  sender_id in (conn.get("owner_id"),
-                                                conn.get("user_id"))):
-        return "skipped-outgoing-or-self-echo"
+    msg = update["business_message"]
+    # Direction next, still before any side effect: skip bot-sent echoes
+    # (sender_business_bot present) and owner-sent messages
+    # (from.id == persisted owner_id); fail closed (raise) if the owner
+    # id or sender identity needed to distinguish direction is missing.
+    if not is_inbound_business_message(msg, conn):
+        return "skipped-outgoing-or-owner-message"
+    chat_id = (msg.get("chat") or {}).get("id")
+    message_id = msg.get("message_id")
+    if not _is_id(chat_id) or not _is_id(message_id):
+        raise PermissionError("business message missing chat/message id "
+                              "— not acting")
     if opted_out(chat_id) or not eligible_to_reply(msg):
         return "not-eligible-or-opted-out"   # stop; no alternate route
 
@@ -272,8 +357,22 @@ def handle_business_message(update, conn, transcribe, compose_reply,
         "business_connection_id": bcid,
         "chat_id": chat_id, "message_id": message_id})
 
-    # 2. Understand it, dispatched by actual type. Only voice/audio is
-    #    transcribed, and only with consent for external processing.
+    # 2. Composition consent gate: without it, no message content goes to
+    #    an external composer (and no transcription is run for a reply
+    #    that cannot be composed). Acknowledge with a fixed local
+    #    placeholder and escalate to the owner for a manual reply.
+    if not composition_consent(chat_id, msg):
+        call("sendChatAction", {
+            "business_connection_id": bcid,
+            "chat_id": chat_id, "action": "typing"})
+        call("sendMessage", {
+            "business_connection_id": bcid, "chat_id": chat_id,
+            "text": "Thanks for your message. This is an automated "
+                    "acknowledgement; the account owner will follow up."})
+        return "acknowledged-escalated-no-composition-consent"
+
+    # 3. Understand it, dispatched by actual type. Only voice/audio is
+    #    transcribed, and only with transcription consent.
     kind = message_kind(msg)
     if kind == "text":
         text = msg["text"]
@@ -288,7 +387,8 @@ def handle_business_message(update, conn, transcribe, compose_reply,
     else:
         text = f"[{kind} message with no caption]"
 
-    # 3. Typing, then reply in the sender's language.
+    # 4. Typing, then reply in the sender's language. compose_reply is an
+    #    external processor and was gated by composition_consent above.
     call("sendChatAction", {
         "business_connection_id": bcid,
         "chat_id": chat_id, "action": "typing"})
@@ -333,10 +433,13 @@ def post_story_photo(conn, photo_path, active_period=86400):
 
 State files (no secrets in either; restrict access, minimise, expire):
 
-`business-connection.json`:
+`business-connection.json` (`owner_id` below is a placeholder numeric id;
+persist the real value from `business_connection.user.id`, see
+https://core.telegram.org/bots/api#businessconnection):
 
 ```json
-{"id": "YOUR_BUSINESS_CONNECTION_ID", "is_enabled": true,
+{"id": "YOUR_BUSINESS_CONNECTION_ID", "owner_id": 123456789,
+ "is_enabled": true,
  "rights": {"can_reply": true, "can_read_messages": true,
             "can_manage_stories": true}}
 ```
@@ -374,15 +477,36 @@ def update_with(msg_overrides=None, bcid="bc-1"):
     return {"update_id": 1, "business_message": msg}
 
 def assert_refused(update, connection):
+    # Consent checks grant everything, so zero side effects below prove
+    # the refusal itself stopped reads/transcription/composition/sends.
     calls.clear(); transcribed.clear(); composed.clear()
     try:
-        handle_business_message(update, connection,
-                                fake_transcribe, fake_compose)
+        handle_business_message(
+            update, connection, fake_transcribe, fake_compose,
+            transcription_consent=lambda chat_id, msg: True,
+            composition_consent=lambda chat_id, msg: True)
         raise AssertionError("should have refused")
     except PermissionError:
         pass
     assert calls == [] and transcribed == [] and composed == [], \
         (calls, transcribed, composed)          # zero side effects
+
+# Saved state persists owner_id from business_connection.user.id
+# (documented BusinessConnection shape), and refuses to save without it.
+saved = connection_state_from_update({"update_id": 2,
+    "business_connection": {
+        "id": "bc-1", "is_enabled": True, "date": int(time.time()),
+        "user": {"id": 4242, "is_bot": False, "first_name": "Owner"},
+        "user_chat_id": 4242,
+        "rights": {"can_reply": True, "can_read_messages": True,
+                   "can_manage_stories": True}}})
+assert saved == conn, saved
+try:
+    connection_state_from_update({"business_connection": {
+        "id": "bc-1", "is_enabled": True, "rights": {}}})
+    raise AssertionError("should have refused to save without owner id")
+except PermissionError:
+    pass
 
 # Real-shaped nested mismatch: refused before any API call.
 assert_refused(update_with(bcid="other-connection"), conn)
@@ -401,32 +525,73 @@ no_reply = {**conn, "rights": {"can_read_messages": True,
                                "can_manage_stories": True}}
 assert_refused(update_with(), no_reply)
 
-# Outgoing/self echo: skipped with zero side effects.
-calls.clear(); transcribed.clear(); composed.clear()
-assert handle_business_message(update_with({"is_outgoing": True}), conn,
-                               fake_transcribe, fake_compose) == \
-    "skipped-outgoing-or-self-echo"
-assert handle_business_message(update_with({"from": {"id": 4242}}), conn,
-                               fake_transcribe, fake_compose) == \
-    "skipped-outgoing-or-self-echo"
-assert calls == [] and transcribed == [] and composed == []
+# Bot-sent echo (documented Message shape: sender_business_bot is a User
+# object) and owner-sent message (from.id == persisted owner_id): both
+# skipped BEFORE any side effect, even with all consent granted — zero
+# reads, zero transcription, zero composition, zero sends.
+grant_all = {"transcription_consent": lambda chat_id, msg: True,
+             "composition_consent": lambda chat_id, msg: True}
+bot_echo = update_with({
+    "from": {"id": 4242, "is_bot": False, "first_name": "Owner"},
+    "sender_business_bot": {"id": 555000111, "is_bot": True,
+                            "first_name": "Example Bot",
+                            "username": "example_bot"}})
+# Isolate the sender_business_bot check itself: present even when from
+# is not the owner, the message is still skipped, never answered.
+bot_echo_other_from = update_with({
+    "sender_business_bot": {"id": 555000111, "is_bot": True,
+                            "first_name": "Example Bot",
+                            "username": "example_bot"}})
+owner_sent = update_with(
+    {"from": {"id": 4242, "is_bot": False, "first_name": "Owner"}})
+for skipped in (bot_echo, bot_echo_other_from, owner_sent):
+    calls.clear(); transcribed.clear(); composed.clear()
+    assert handle_business_message(skipped, conn, fake_transcribe,
+                                   fake_compose, **grant_all) == \
+        "skipped-outgoing-or-owner-message"
+    assert calls == [] and transcribed == [] and composed == [], \
+        (calls, transcribed, composed)
 
-# Voice note WITHOUT transcription consent: seen + reply happen, but the
-# external transcriber is never called (consent gate is code, not comment).
+# Missing identity fails closed with zero side effects: saved connection
+# without owner_id, message without from, and from without an id.
+assert_refused(update_with(),
+               {k: v for k, v in conn.items() if k != "owner_id"})
+no_from = update_with()
+del no_from["business_message"]["from"]
+assert_refused(no_from, conn)
+assert_refused(update_with({"from": {"is_bot": False}}), conn)
+
+# Voice note WITHOUT transcription consent (composition consent granted):
+# seen + reply happen, but the external transcriber is never called
+# (consent gate is code, not comment).
 calls.clear(); transcribed.clear(); composed.clear()
 voice = update_with({"voice": {"file_id": "YOUR_FILE_ID"}})
 del voice["business_message"]["text"]
-assert handle_business_message(voice, conn, fake_transcribe,
-                               fake_compose) == "replied"
+assert handle_business_message(
+    voice, conn, fake_transcribe, fake_compose,
+    composition_consent=lambda chat_id, msg: True) == "replied"
 assert transcribed == [] and "consent" in composed[0]
 assert [m for m, _ in calls] == ["readBusinessMessage",
                                  "sendChatAction", "sendMessage"]
-# With consent granted for this sender, transcription does run.
+# With both consents granted for this sender, transcription and
+# composition both run.
+calls.clear(); transcribed.clear(); composed.clear()
+assert handle_business_message(voice, conn, fake_transcribe,
+                               fake_compose, **grant_all) == "replied"
+assert len(transcribed) == 1 and len(composed) == 1
+# WITHOUT composition consent (the default), the external composer is
+# never called — even if transcription consent was granted, no content
+# is sent to either external processor; only the fixed local
+# acknowledgement placeholder is sent, for owner escalation.
 calls.clear(); transcribed.clear(); composed.clear()
 assert handle_business_message(
     voice, conn, fake_transcribe, fake_compose,
-    transcription_consent=lambda chat_id, msg: True) == "replied"
-assert len(transcribed) == 1
+    transcription_consent=lambda chat_id, msg: True) == \
+    "acknowledged-escalated-no-composition-consent"
+assert transcribed == [] and composed == []
+assert [m for m, _ in calls] == ["readBusinessMessage",
+                                 "sendChatAction", "sendMessage"]
+assert "automated acknowledgement" in calls[-1][1]["text"]
 
 # Sticker is dispatched as sticker, never transcribed.
 assert message_kind({"sticker": {}}) == "sticker"
@@ -445,19 +610,25 @@ print("mock tests passed")
 - **Permissions:** Chat Automation rights granted in the app (reply, read,
   manage stories, delete — grant deliberately); Bot API access via the
   vault-held bot token.
-- **External services:** Telegram Bot API; optional transcription/voice
-  services.
+- **External services:** Telegram Bot API; optional transcription,
+  reply-composition, and voice services — each receiving private message
+  content only under consent covering that processor, gated in code with
+  defaults of "no".
 - **Side effects:** messages and stories appear from the real account.
   Read receipts are sent. This is the highest-trust plug-in in this set:
   a wrong reply is indistinguishable from the account owner speaking.
 - **Expected costs:** Telegram Bot API is free; costs are agent runtime and
-  any voice/transcription usage.
+  any transcription/composition/voice usage.
 
 ## Example inputs and outputs
 
-Input: a stranger sends a voice note to the account.
+Input: a stranger sends a voice note to the account, with consent covering
+the transcription and composition processors used.
 Output: double tick immediately, typing indicator, then a reply (text or
 voice) that answers what the voice note actually said, in their language.
+Without composition consent the output is instead the fixed automated
+acknowledgement plus escalation to the owner, with no external composer
+call.
 
 Input: enqueue a story photo through the queue.
 Output: story visible on the account for `active_period` seconds, subject
@@ -476,11 +647,18 @@ to the account's story-privacy setting; job moved to done only after the
   `update["business_message"]["business_connection_id"]` to be present and
   exactly match (no fallback to the saved ID), check enabled state,
   `can_read_messages` before `readBusinessMessage` and `can_reply` before
-  replying, skip outgoing/self echoes, and gate external transcription on
-  consent in code. Owner-initiated story posting validates the saved
-  connection separately. Official references:
-  https://core.telegram.org/bots/api#update,
+  replying, then check direction before any side effect: skip messages
+  with `sender_business_bot` present (bot-sent on behalf of the account)
+  and messages whose `from.id` equals the persisted `owner_id` (taken
+  from `business_connection.user.id`); fail closed — no read,
+  transcription, composition, or send — if `owner_id` or `from.id` is
+  missing. Gate external transcription AND external reply composition on
+  consent in code, each defaulting to "no"; without composition consent,
+  send only a fixed local acknowledgement and escalate. Owner-initiated
+  story posting validates the saved connection separately. Official
+  references: https://core.telegram.org/bots/api#update,
   https://core.telegram.org/bots/api#message,
+  https://core.telegram.org/bots/api#businessconnection,
   https://core.telegram.org/bots/api#poststory and
   https://core.telegram.org/bots/api#businessbotrights.
 - The bot can only message chats it has saved from incoming business
@@ -496,11 +674,15 @@ to the account's story-privacy setting; job moved to done only after the
 ## How it was tested
 
 Evidence status: author-reported production experience (December 2026) for
-the connection/reply/story behaviour below. The validation, type-dispatch,
-and corrected `postStory` multipart code above were revised on 2026-12-17
-after review and are covered by the mock tests in this file; the revised
-code as written is not live-verified. Re-check the official references
-above before relying on field names or rights.
+the connection/reply/story behaviour below. The validation, direction
+check (`sender_business_bot` / owner `from.id`, failing closed on missing
+identity), type-dispatch, transcription/composition consent gates, and
+corrected `postStory` multipart code above were revised on 2026-12-17
+after review and are covered by the mock tests in this file (including
+bot-echo, owner-message, and missing-identity regressions asserting zero
+reads, transcription, composition, and sends); the revised code as
+written is not live-verified. Re-check the official references above
+before relying on field names or rights.
 
 - Business connection captured live (enabled, can_reply plus read/story
   rights) and persisted; replies sent as the account.

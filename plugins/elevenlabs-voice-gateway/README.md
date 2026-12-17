@@ -65,6 +65,13 @@ voice work.
   model's native generated voice when I have approved a gateway voice.
 - Verify the connector with a harmless read (list voices) before the first
   real generation, and report which workspace/voice actually answered.
+- If you (re)deploy the gateway as a Cloudflare Worker, never export an
+  injectable test helper such as handleRequest(request, env, fetchImpl)
+  directly as the fetch handler: Cloudflare calls the handler as
+  fetch(request, env, ctx), where ctx is an ExecutionContext, not fetch.
+  Wrap it instead — export default { fetch(request, env, ctx) {
+  return handleRequest(request, env); } }; — per
+  https://developers.cloudflare.com/workers/runtime-apis/handlers/fetch/
 ```
 
 ## Step-by-step setup
@@ -98,7 +105,14 @@ voice work.
    the actual multipart file field is a file with an allowed audio type
    and size before forwarding, enforce rate/cost limits, return sanitised
    errors (never forward upstream error bodies or secrets verbatim), and
-   refuse redirects on credential-carrying requests.
+   refuse redirects on credential-carrying requests. On Cloudflare
+   Workers the production export must be a wrapper —
+   `export default { fetch(request, env, ctx) { return handleRequest(request, env); } };`
+   — because Cloudflare passes an `ExecutionContext` as the third
+   argument (`ctx`), not a `fetch` function, so an injectable
+   `handleRequest(request, env, fetchImpl)` must never be exported
+   directly as the handler:
+   https://developers.cloudflare.com/workers/runtime-apis/handlers/fetch/
 3. **Store secrets server-side only.** ElevenLabs keys go in the gateway's
    secret store (for example Worker secrets). The gateway token is a separate
    random secret you generate.
@@ -118,7 +132,13 @@ Gateway sketch (Cloudflare Worker style; adapt to your platform). This is
 a hardened skeleton: validation, limits, sanitised errors, redirect
 refusal, upstream `/v2/voices` pagination, and a transcribe forwarder are
 shown; the in-memory rate limiter is per-isolate only — use your platform's
-durable store (KV/Durable Object/Redis) for a real global limit:
+durable store (KV/Durable Object/Redis) for a real global limit.
+`handleRequest(request, env, fetchImpl)` below is an injectable helper kept
+only so mock tests can stub the upstream; it is **not** the Worker handler.
+Cloudflare invokes the exported handler as `fetch(request, env, ctx)` with
+an `ExecutionContext` third argument, so the production export at the end
+wraps the helper and drops `ctx` instead of letting it land in `fetchImpl`:
+https://developers.cloudflare.com/workers/runtime-apis/handlers/fetch/
 
 ```js
 // Secrets: GATEWAY_TOKEN, ELEVENLABS_KEY_MAIN, ELEVENLABS_KEY_ALT
@@ -177,6 +197,12 @@ async function upstream(path, key, init = {}, fetchImpl = fetch) {
   return r;
 }
 
+// Injectable helper for mock tests ONLY — never use this directly as
+// the Worker fetch handler. Cloudflare calls fetch(request, env, ctx)
+// with an ExecutionContext as the third argument, not a fetch function,
+// so ctx would be mistaken for fetchImpl and every upstream call would
+// fail. The production wrapper is at the end of this block.
+// https://developers.cloudflare.com/workers/runtime-apis/handlers/fetch/
 export async function handleRequest(request, env, fetchImpl = fetch) {
     if (!env.GATEWAY_TOKEN ||
         request.headers.get("Authorization") !== `Bearer ${env.GATEWAY_TOKEN}`) {
@@ -215,6 +241,12 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
       let body;
       try { body = JSON.parse(new TextDecoder().decode(raw)); }
       catch { return fail(400, "bad json"); }
+      // Valid JSON is not enough: null/array/primitive bodies must be
+      // rejected (sanitised 400) before destructuring — destructuring
+      // null would throw, and the others have no fields to read.
+      if (body === null || typeof body !== "object" || Array.isArray(body)) {
+        return fail(400, "json body must be an object");
+      }
       const { voice_id, text, model_id = "eleven_multilingual_v2" } = body;
       if (!/^[A-Za-z0-9_-]{8,64}$/.test(voice_id || "")) {
         return fail(400, "invalid voice_id");
@@ -278,7 +310,12 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
     return fail(404, "not found");
 }
 
-export default { fetch: handleRequest };
+// Production Worker handler: Cloudflare passes (request, env, ctx), so
+// wrap the injectable helper and do NOT forward ctx as fetchImpl; the
+// helper then uses the real global fetch. This is the only default
+// export, and handleRequest is never the handler itself.
+// https://developers.cloudflare.com/workers/runtime-apis/handlers/fetch/
+export default { fetch(request, env, ctx) { return handleRequest(request, env); } };
 ```
 
 Agent-side helper sketch (Python; token comes from the vault surrogate, never
@@ -384,12 +421,18 @@ print("mock tests passed")
 Gateway-side regression tests with a mocked upstream (no network, no
 credits). The key cases: an oversized upload with **no Content-Length
 header** and a non-file multipart field must both be rejected with **zero
-upstream requests**:
+upstream requests**; the **exported** Worker handler must work when
+Cloudflare passes an `ExecutionContext`-shaped third argument (stubbing
+the global `fetch`, since the wrapper deliberately takes no injectable
+fetch); non-object JSON bodies (`null`, arrays, primitives) must be
+rejected with a sanitised `400`; and an upstream error body must never
+appear in the gateway response:
 
 ```js
 // test_gateway_mocks.mjs — gateway code above saved as ./gateway.mjs;
-// handleRequest takes an injectable fetch so upstream can be counted.
-import { handleRequest } from "./gateway.mjs";
+// handleRequest takes an injectable fetch so upstream can be counted,
+// and the default export is the production Worker handler under test.
+import worker, { handleRequest } from "./gateway.mjs";
 import assert from "node:assert";
 
 const env = { GATEWAY_TOKEN: "test-token", ELEVENLABS_KEY_MAIN: "test-key" };
@@ -469,14 +512,92 @@ const auth = { Authorization: "Bearer test-token" };
   assert.equal(res.status, 413);             // oversized JSON bounded too
   assert.equal(upstreamCalls, 0);
 }
+
+// 4. EXPORTED handler with a Cloudflare-shaped third argument: ctx is an
+//    ExecutionContext, not fetch. The wrapper must drop it and use the
+//    real (here stubbed) global fetch, so the upstream call succeeds.
+//    Exporting handleRequest directly would call ctx as fetch and fail.
+//    https://developers.cloudflare.com/workers/runtime-apis/handlers/fetch/
+{
+  const realFetch = globalThis.fetch;
+  const seenUrls = [];
+  globalThis.fetch = async (url) => {
+    seenUrls.push(String(url));
+    return Response.json({
+      voices: [{ name: "Example Voice" }], has_more: false,
+    });
+  };
+  try {
+    const ctx = { waitUntil() {}, passThroughOnException() {} };
+    const res = await worker.fetch(new Request(
+      "https://your-gateway.example.workers.dev/v1/voices",
+      { headers: auth }), env, ctx);
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.voices[0].name, "Example Voice");
+    assert.equal(seenUrls.length, 1);
+    assert.ok(seenUrls[0].includes("/v2/voices"));  // upstream reached
+  } finally {
+    globalThis.fetch = realFetch;             // always restore the stub
+  }
+}
+
+// 5. JSON bodies that parse but are not objects (null, array, string,
+//    number, boolean): sanitised 400 before destructuring, zero upstream.
+{
+  for (const rawBody of ["null", "[]", '"text"', "42", "true"]) {
+    const res = await handleRequest(new Request(
+      "https://your-gateway.example.workers.dev/v1/tts", {
+        method: "POST",
+        headers: { ...auth, "Content-Type": "application/json" },
+        body: rawBody,
+      }), env, fakeFetch);
+    assert.equal(res.status, 400, `body ${rawBody} must be rejected`);
+    assert.deepEqual(await res.json(),
+                     { error: "json body must be an object" });
+  }
+  assert.equal(upstreamCalls, 0);
+}
+
+// 6. Upstream error stays sanitised: the upstream body (which may carry
+//    account detail) is never forwarded to the caller.
+{
+  const marker = "upstream-internal-detail-marker";
+  let errorCalls = 0;
+  const failingFetch = async () => {
+    errorCalls++;
+    return Response.json({ detail: marker }, { status: 500 });
+  };
+  const res = await handleRequest(new Request(
+    "https://your-gateway.example.workers.dev/v1/tts", {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ voice_id: "voice12345", text: "hello" }),
+    }), env, failingFetch);
+  assert.equal(errorCalls, 1);
+  assert.equal(res.status, 502);
+  const text = await res.text();
+  assert.ok(!text.includes(marker));         // no upstream body forwarded
+  assert.deepEqual(JSON.parse(text), { error: "tts failed" });
+
+  const voicesRes = await handleRequest(new Request(
+    "https://your-gateway.example.workers.dev/v1/voices",
+    { headers: auth }), env, failingFetch);
+  assert.equal(voicesRes.status, 502);
+  const voicesText = await voicesRes.text();
+  assert.ok(!voicesText.includes(marker));
+  assert.deepEqual(JSON.parse(voicesText), { error: "voice list failed" });
+}
 console.log("gateway mock tests passed");
 ```
 
 Also test before deploying: missing/wrong gateway token → 401; unknown
 workspace → 400; oversized text → 400; upstream 3xx → 502 with no
-credential forwarded; upstream error body never appears in the gateway
-response; `/v2/voices` pagination follows `next_page_token` until
-`has_more` is false.
+credential forwarded; `/v2/voices` pagination follows `next_page_token`
+until `has_more` is false. (Covered by the mock suite above: the exported
+handler called with an `ExecutionContext`-shaped `ctx`, non-object JSON
+bodies → sanitised 400, and upstream error bodies never appearing in the
+gateway response.)
 
 ## Permissions, external services, side effects, expected costs
 
@@ -529,16 +650,26 @@ Input: a 20-second voice note in any supported language, uploaded to
   on it. (Marked untested as written here; the gateway pattern itself —
   Bearer in, `xi-api-key` out, workspace routing, voice listing, TTS — is the
   verified part.)
+- Cloudflare Workers invoke the exported handler as
+  `fetch(request, env, ctx)`; `ctx` is an `ExecutionContext`, not a fetch
+  function. Any helper with an injectable third parameter (for example
+  `handleRequest(request, env, fetchImpl)` for mock tests) must sit behind
+  a wrapper export and must never be exported directly as the handler, or
+  live upstream calls will fail even though direct helper calls in tests
+  pass: https://developers.cloudflare.com/workers/runtime-apis/handlers/fetch/
 
 ## How it was tested
 
 Evidence status: author-reported production experience (December 2026) for
 the gateway pattern below. The hardened gateway/helper code above
-(validation, limits, sanitised errors, redirect refusal, `/v2/voices`
-pagination, transcribe command) was revised on 2026-12-17 after review and
-is covered by the mock tests in this file; as written it is not
-live-verified. Start paid generation in dry-run/manual-approval mode and
-cap per-day characters/credits in the gateway.
+(validation including non-object JSON rejection, limits, sanitised errors,
+redirect refusal, `/v2/voices` pagination, transcribe command, and the
+wrapper export for Cloudflare's `fetch(request, env, ctx)` handler
+signature) was revised on 2026-12-17 after review and is covered by the
+mock tests in this file — including calling the exported handler with an
+`ExecutionContext`-shaped `ctx` against a stubbed global fetch; as written
+it is not live-verified. Start paid generation in dry-run/manual-approval
+mode and cap per-day characters/credits in the gateway.
 
 - Gateway connected to the agent via a Bearer-token custom connector and
   verified with a voice-list read before first generation.

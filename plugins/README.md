@@ -18,7 +18,7 @@ removed. Placeholders only: `YOUR_API_KEY`, `YOUR_BOT_TOKEN`,
 | [telegram-multi-bot-personas](telegram-multi-bot-personas/README.md) | Several distinct character personas on Telegram | One bot + one connector per persona; unquoted-surrogate fix for the 404 bug; never repeat another persona's line |
 | [telegram-business-automation](telegram-business-automation/README.md) | Reply as a real Telegram account | Chat Automation business connection, seen-first then typing then reply, `postStory`, no MTProto session in a vault |
 | [mobilerun-cloud-phone](mobilerun-cloud-phone/README.md) | A cloud Android phone for app-only tasks | Mobilerun MCP by OAuth login-and-approve, persistent device, batched weekly sessions, stop immediately |
-| [github-agent-account](github-agent-account/README.md) | Give your agent its own GitHub account with full working access | Dedicated agent account + GitHub App on a fork for branch/push/PR, collaborator invite, classic PAT in a secure vault for user-level actions the app and fine-grained tokens cannot do |
+| [github-agent-account](github-agent-account/README.md) | Give your agent its own GitHub account, least-privilege | Dedicated agent account + GitHub App on a fork for branch/push/PR (no upstream collaborator write needed); invitation acceptance via one-time browser click or short-lived `repo:invite`-scoped token in a secure vault |
 
 ## How to use these with your agent
 
