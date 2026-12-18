@@ -49,43 +49,64 @@ day-start in the configured timezone, once per local date:
    keep the current interval — do not switch in either direction — and
    report usage, current interval and reset time once for that reset
    timestamp. A reset timestamp at or before now is *not* an upcoming
-   reset: it means the reset already passed (or the value is stale), so
-   skip the hold and continue; treat it as a confirmed reset for rule 4
-   and store the fresh reset timestamp when one is available.
+   reset, so skip the hold and continue — but a stale timestamp alone
+   does not prove a rollover happened (see rule 4 for what does). Keep
+   any recovery flag set during a hold; it is evaluated on a later
+   eligible read.
 3. **Slow down.** Else, if usage is at or above the high-water mark
-   (default 80%), set the slow interval (default 20 minutes). If it is
+   (default 80%), set the slow interval (default 20 minutes) and clear
+   any recovery flag — the job is now legitimately slow. If it is
    already slow, change nothing and send no repeat notification.
 4. **Speed back up.** Else (usage below 80%), set the fast interval
    (default 10 minutes) when any of these holds:
    - the job is already fast (nothing changes, no notification), or
    - usage is below the low-water mark (default 20%) — the normal
      post-reset case, or
-   - a reset is confirmed since the job slowed down (the reset timestamp
-     advanced, the previous reset time has passed, or usage dropped
-     below the previously recorded usage) and usage is below 80%. This
-     escape hatch covers a first post-reset sample that is already 25%
-     or 50%: the job returns to fast instead of staying slow for another
-     week waiting to fall below 20%.
-   If the job is slow, usage is 20–79%, and no reset can be confirmed
-   (for example the state was lost), stay slow for that day, write the
-   state fields, and re-evaluate on the next daily read; if state is
-   still missing or stale on that next read and usage is below 80% with
-   the reset more than 12 hours away, adopt the fast interval as the
-   baseline rather than staying slow indefinitely.
+   - a rollover is reliably confirmed since the job slowed down and
+     usage is below 80%. Reliable evidence is only one of: (a) a new
+     allowance-period ID different from the stored one, or (b) the
+     previously stored reset boundary has passed *and* a fresh next
+     reset timestamp in the future beyond that boundary is reported.
+     A usage drop alone is not evidence — a correction from 81% to 79%
+     with the same future reset time keeps the job slow with no change
+     message — and neither is a stale reset timestamp by itself. This
+     escape hatch covers a genuine first post-reset sample that is
+     already 25% or 50%: the job returns to fast instead of staying
+     slow for another week waiting to fall below 20%, or
+   - a persisted recovery flag from an earlier missing-state read is
+     due (see below).
+   If the job is slow, usage is 20–79%, no rollover is reliably
+   confirmed, and the state at entry was missing or stale, stay slow
+   for that day, rebuild the state fields, and persist
+   `recovery_pending: true` with `recovery_set_local_date` set to
+   today. This flag — not reset detection — is the missing-state
+   fallback, and it survives the state becoming valid. On the next
+   eligible daily read (a later local date; same-day repeats do
+   nothing), if the flag is set, usage is below 80%, and the reset is
+   more than 12 hours away, restore the fast interval once, verify it
+   by re-reading the schedule, notify once, and clear the flag. The
+   hold (rule 2) and high-usage (rule 3) rules still take precedence:
+   during a hold the flag is kept, and at 80% or more it is cleared.
+   If the restore edit or its verification fails, keep the flag and
+   retry on the next daily read. With valid state and no flag, slow at
+   20–79% without reliable rollover evidence simply stays slow.
 
-So at 50% usage: a fast job stays fast; a slow job returns to fast if a
-reset is confirmed (the usual reason usage fell from 80%+ to 50%), and
-otherwise stays slow one more day while state is rebuilt. Rules 3 and 4
-never conflict because the hold is evaluated first and the 80% test
-splits the remaining cases.
+So at 50% usage: a fast job stays fast; a slow job returns to fast on
+reliable rollover evidence, or one day later via the persisted recovery
+flag if it started slow with missing state at 50% and reads 55% the next
+day with no reset and more than 12 hours left. A mere usage correction
+(81% to 79%, same reset) changes nothing. Rules 2–4 never conflict
+because the hold is evaluated first and the 80% test splits the rest.
 
 | Situation (after the hold check) | Interval |
 | --- | --- |
 | Usage >= 80% | Slow (default 20 min) |
 | Usage < 80%, already fast | Fast (default 10 min), unchanged |
 | Usage < 20% | Fast |
-| Usage 20–79%, reset confirmed | Fast (escape hatch) |
-| Usage 20–79%, slow, no reset confirmed | Stay slow, rebuild state |
+| Usage 20–79%, rollover reliably confirmed | Fast (escape hatch) |
+| Usage 79% after an 81% correction, same reset | Stay slow, no message |
+| Usage 20–79%, slow, missing state, no rollover evidence | Stay slow, rebuild state, set recovery flag |
+| Usage < 80%, recovery flag due, reset > 12h away | Fast once, verify, notify once, clear flag |
 | Reset in `(0, 12h]` | Hold current interval, report once |
 
 ## Supported agent / prerequisites
@@ -111,12 +132,18 @@ Keep these fields in the job's state header, where every run reads them:
 | `last_usage_percent` | Usage seen on the last successful read |
 | `current_interval_minutes` | Interval the job believes is set |
 | `hold_reported_for_reset` | Reset timestamp a hold report was already sent for |
+| `allowance_period_id` | Allowance-period ID from the last successful read, if the plan exposes one |
 | `failure_alerted_local_date` | Local date a failure alert was already sent |
+| `recovery_pending` | Missing-state recovery flag awaiting its next eligible daily read |
+| `recovery_set_local_date` | Local date the recovery flag was set |
 
 - **Missing or stale state:** if fields are absent, or the last check
   date is more than a day old, treat the next run as a fresh daily read:
-  read usage, apply the decision rules with the escape hatches above,
-  and rewrite all fields. Never guess usage from stale state.
+  read usage, apply the decision rules, and rewrite all fields. Never
+  guess usage from stale state. If that read leaves a slow job at
+  20–79% without reliable rollover evidence, persist the recovery flag
+  and its date alongside the rebuilt fields — tomorrow's state will be
+  valid, so the flag, not missingness, is what triggers recovery.
 - **Missed runs:** if the job did not run for a day or more, the next
   run performs the daily read immediately, whatever the time of day,
   and sends at most the one notification the current decision calls for
@@ -155,25 +182,32 @@ Paste this to your agent, filling in your own values:
 >    minutes, high-water mark 80%, low-water mark 20%, hold window 12
 >    hours. Store in the job's state header: timezone,
 >    last successful local check date, previous reset timestamp, last
->    usage percent, current interval, hold-reported reset timestamp,
->    and failure-alerted local date.
+>    usage percent, current interval, allowance-period ID if available,
+>    hold-reported reset timestamp, failure-alerted local date, and a
+>    recovery-pending flag with the local date it was set.
 > 2. On the first run at or after day-start each local date — or the
 >    first run after missed days — read my usage percent and next reset
 >    timestamp once. Use a single-flight guard so overlapping runs skip
 >    this. If the read fails, keep the interval, alert me at most once
 >    that local date, and retry on the next scheduled run.
 > 3. Evaluate in this order: (a) if the reset is in the future and
->    within 12 hours inclusive, hold the current interval and report
->    usage once for that reset; a reset time at or before now means it
->    already passed, so do not hold. (b) Else if usage is 80% or more,
->    set 20 minutes. (c) Else set 10 minutes if already fast, if usage
->    is below 20%, or if a reset is confirmed since slowing down
->    (reset timestamp advanced, previous reset passed, or usage dropped
->    below the last recorded value) — even if usage is already 25–79%.
->    If slow at 20–79% with no confirmed reset, stay slow that day and
->    rebuild state; if state is still missing or stale next read and
->    usage is below 80% with reset over 12 hours away, adopt 10
->    minutes as the baseline.
+>    within 12 hours inclusive, hold the current interval, keep any
+>    recovery flag, and report usage once for that reset; a reset time
+>    at or before now is not upcoming, so do not hold — but a stale
+>    timestamp alone never proves a rollover. (b) Else if usage is 80%
+>    or more, set 20 minutes and clear any recovery flag. (c) Else set
+>    10 minutes if already fast, if usage is below 20%, or if a
+>    rollover is reliably confirmed — a new allowance-period ID, or
+>    the previously stored reset boundary passed with a fresh future
+>    reset beyond it — even if usage is already 25–79%. A usage drop
+>    alone (81% corrected to 79%, same reset) is not confirmation:
+>    stay slow, no message. (d) If slow at 20–79% with missing or
+>    stale state and no reliable rollover evidence, stay slow, rebuild
+>    state, and persist a recovery flag with today's local date. On
+>    the next eligible daily read, if that flag is set, usage is below
+>    80% and reset is over 12 hours away, restore 10 minutes once,
+>    verify it, notify once and clear the flag; keep the flag if the
+>    edit or verification fails.
 > 4. Before retrying any failed or uncertain schedule edit, re-read the
 >    actual schedule. Verify each change by re-reading the schedule,
 >    and only then tell me, in one line: usage, new interval, reset
@@ -224,11 +258,12 @@ except where the testing section says otherwise.
 | Fast | 80% | 3 days away | Slow | One change message |
 | Slow | 85% | 3 days away | Slow, unchanged | None (no repeat) |
 | Fast | 50% | 3 days away | Fast, unchanged | None |
-| Slow | 50%, reset confirmed | 6 days away | Fast (escape hatch) | One change message |
-| Slow | 50%, no reset confirmed | 3 days away | Stay slow, rebuild state | None |
+| Slow | 50%, rollover reliably confirmed | 6 days away | Fast (escape hatch) | One change message |
+| Slow | 79%, corrected from 81%, same reset | 3 days away | Stay slow | None |
+| Slow | 25%, stale reset timestamp only | No fresh reset reported | Stay slow | None |
 | Slow | 19% after reset | 6 days away | Fast | One change message |
-| Slow | 20% after reset, reset confirmed | 6 days away | Fast (escape hatch) | One change message |
-| Slow | 25% first post-reset sample | 6 days away | Fast (escape hatch) | One change message |
+| Slow | 20% after reset, rollover confirmed | 6 days away | Fast (escape hatch) | One change message |
+| Slow | 25%, genuine rollover (new period ID, or boundary passed + fresh future reset) | 6 days away | Fast (escape hatch) | One change message |
 | Fast | 85% | 6 hours away | Hold fast | One hold report |
 | Slow | 85% | 6 hours away | Hold slow | One hold report |
 | Fast | 85% | Exactly 12 hours away | Hold fast (boundary inclusive) | One hold report |
@@ -237,8 +272,9 @@ except where the testing section says otherwise.
 | Fast | 85% | 6 hours away, second run same day | Hold fast | None (already reported) |
 | Any | Read fails | Unknown | Unchanged | One failure alert that local date |
 | Any | Read fails again same date | Unknown | Unchanged | None (deduplicated) |
-| Slow | 50%, state missing | 3 days away | Stay slow, write state | None |
-| Slow | 50%, state still missing next read | Over 12 hours away | Fast (baseline adopted) | One change message |
+| Slow | 50%, state missing (day 1) | 3 days away | Stay slow, rebuild state, set recovery flag | None |
+| Slow | 55%, valid state, recovery flag due (day 2) | Over 12 hours away, no reset | Fast once, verify, clear flag | One change message |
+| Slow | 55%, recovery flag set, same local date repeat | Over 12 hours away | Stay slow (not yet eligible) | None |
 | Fast | 85%, schedule edit fails | 3 days away | Verify actual schedule before one retry | Failure alert if unverified, no success message |
 
 ## How it was tested
@@ -251,6 +287,6 @@ unchanged at 10 minutes. That verifies only the unchanged-interval path.
 
 Not yet observed live at the time of writing, and therefore unverified:
 the 80% switch to slow, the post-reset switch back to fast (including
-the 20–79% escape hatch), the 12-hour hold and its report, failure
+the 20–79% escape hatch and persisted recovery flag), the 12-hour hold and its report, failure
 alerts, and all change notifications. The scenario table above states
 expected behaviour for those paths, not measured results.
