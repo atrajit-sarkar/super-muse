@@ -19,6 +19,7 @@ removed. Placeholders only: `YOUR_API_KEY`, `YOUR_BOT_TOKEN`,
 | [telegram-business-automation](telegram-business-automation/README.md) | Reply as a real Telegram account | Chat Automation business connection, seen-first then typing then reply, `postStory`, no MTProto session in a vault |
 | [mobilerun-cloud-phone](mobilerun-cloud-phone/README.md) | A cloud Android phone for app-only tasks | Mobilerun MCP by OAuth login-and-approve, persistent device, batched weekly sessions, stop immediately |
 | [github-agent-account](github-agent-account/README.md) | Give your agent its own GitHub account, least-privilege | Dedicated agent account + GitHub App on a fork for branch/push/PR (no upstream collaborator write needed); invitation acceptance via one-time browser click or short-lived `repo:invite`-scoped token in a secure vault |
+| [token-aware-check-scheduler](token-aware-check-scheduler/README.md) | Pace one existing background check against your weekly allowance (not active-chat polling) | Daily usage read adjusts that job only: 80%+ switches 10 min to 20 min, 12-hour pre-reset hold, back to fast after a confirmed reset; no second watcher, scheduled posts untouched |
 
 ## How to use these with your agent
 
