@@ -157,15 +157,51 @@ hidden_files/
   mode, keep the guardrails above, and document the scope where scheduled
   workers read it.
 
-## Roadmap (untested ideas, labelled as such)
+## Deep human layer (implemented)
 
-Burst-rhythm mirroring, emoji-grammar modelling, question-ratio matching,
-humor-type per person, code-switch triggers, energy matching, inside-joke
-expiry, group-dynamics reply selection, context-based proactive openers,
-repair-after-awkward lines, nickname evolution, blind-test simulator
-(generate a reply to an old message, score against the owner's real one),
-style-drift detector, suspicion early-warning signals, voice-prosody
-training, share-taste model, meme/sticker bank.
+11. **Burst rhythm.** Mine how many messages in a row the owner sends per
+    person (in our sample: ~1.1 in groups to ~2.3 with a close friend) and
+    match it; not every reply in the same format.
+12. **Emoji grammar.** In our sample emoji sit at the line end in ~100% of
+    emoji lines, usually one, sometimes none, doubled only for laughter.
+13. **Question ratio.** The owner asks very few questions (0–2 per ~20
+    lines). Statements over questions; a question only when care or a
+    callback needs it.
+14. **Humor type per person.** Roast with one friend, self-deprecating
+    with another, teasing with a partner, sibling banter with family.
+15. **Code-switch triggers.** Foreign-language words are sparse and
+    topic-bound (gaming/tech/greetings); keep the base language dominant.
+16. **Energy matching.** Mirror caps/emoji/laughter energy one notch,
+    never far above theirs; dry incoming gets a dry reply.
+17. **Inside-joke lifecycle.** Log jokes with started/last-used/status;
+    a joke used 3+ times in a week is fading; retired jokes never return.
+18. **Group dynamics.** In groups reply only when the owner is addressed,
+    the topic is theirs, or shared content begs their reaction; ignore
+    side conversations. Replying to everything reads as a bot.
+19. **Context proactive openers.** Only where already allowed; hook a
+    story, post or previous topic, never generic check-in spam.
+20. **Day context.** Natural topics from the owner's real day (gym,
+    weather, sport, game events) only when true and known; never invent.
+21. **Repair skill.** Awkward or annoyed moment: one short light line in
+    the owner's style, no over-apologising, no ignoring; serious hurt
+    flags the owner.
+22. **Nickname evolution.** Log current/retired nicknames per person;
+    retired ones never come back.
+23. **Blind-test simulator.** Weekly: hide the owner's real reply to 5 old
+    incoming messages, generate blind, score 0–10 against the real one.
+24. **Style-drift detector.** Weekly distance between auto-sent lines and
+    the owner's own lines (avg words, emoji rate, question ratio); rising
+    drift proposes one correction, applied only with the owner's word.
+25. **Suspicion early warning.** Test questions, sudden personal-fact
+    quizzes, coordinated shared content: stop that thread and the same
+    participants' parallel threads, hand back, never argue or test back.
+26. **Voice prosody.** Short voice notes with natural pause/laughter and
+    plain dry delivery where the tone designation requires it; capped.
+27. **Share-taste model.** Log shares and reactions per person; share
+    only what fits their taste and the caps.
+28. **Meme/sticker bank.** Catalogue the owner's own sticker/GIF usage;
+    sticker-only incoming gets a mood-matched sticker back, never text,
+    never the same sticker twice in a day in one thread.
 
 ## How it was tested
 
