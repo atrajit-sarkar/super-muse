@@ -426,6 +426,140 @@ chat history have been removed; only placeholders are used
   - *Benefit:* the design can be evaluated and regression-tested without
     touching a real inbox.
 
+## Prerequisites and step-by-step setup
+
+- **Supported agents/platforms:** any capable agent with (a) a messaging
+  connector that can list threads, read recent messages and send with an
+  approval step, (b) a scheduler (cron) plus optionally an event hook,
+  and (c) durable files for state. Developed against a Muse-style setup
+  with an Instagram DM connector; the recipe itself is platform-neutral.
+- **Connector permissions/eligibility:** use only the provider's official
+  connector/API route for the account you own. Check eligibility and
+  messaging windows in the provider's current docs; if a thread or action
+  is ineligible, that is a hard stop, not a routing problem.
+- **Credentials:** sign in through the agent's secure credential flow
+  (OAuth or vault) on the provider's own page. Never paste a password,
+  token or session cookie into chat, files, prompts or logs.
+- **State files:** create the files listed under "Files the system keeps"
+  in a private workspace (never a public repo), restricted to the agent
+  account, with the retention rules below.
+- **Scheduler:** a 60-second event hook if available, plus a 10-minute
+  cron fallback; night pause 23:00–08:00 local. If no hook exists, the
+  cron alone still works, just slower.
+- **Dry-run first:** start in draft/approval mode. Verify with a harmless
+  read (list threads, read one thread) before any send, then one approved
+  end-to-end reply to a thread you control, then widen scope contact by
+  contact.
+- **Pause/Resume and kill switch:** a manual Pause per thread and a
+  global kill switch (disable the schedule) override everything,
+  including the idle-resume timer. Opt-out by any contact is recorded
+  and is a hard stop on every route.
+- **Costs:** agent tokens per check (quiet runs are deliberately cheap:
+  state header + inbox list only), plus any provider/connector plan
+  costs. No per-message fee is assumed; check your provider.
+- **Realistic limitations:** some threads may be invisible to the API
+  connector; owner-outbound/typing events may not be exposed (see the
+  fail-closed fallback in the prompt); approvals need a human tap, so
+  replies are not instant; no exactly-once delivery is promised.
+
+## Reusable prompt (exact, copy/paste)
+
+Replace the placeholders, then paste this to your agent:
+
+```markdown
+Set up delegated DM replies for my account @your_handle, following these
+rules exactly. Keep a written scope file that every scheduled worker
+reads before acting.
+
+1. Scope and authorization
+   - Reply only in DM threads I list. Per contact, record separately:
+     tone (friendship / family / professional / partner) and
+     authorization (draft-only / approval-card / explicitly configured
+     auto-send). Default authorization is approval-card.
+   - An approval is tied to the exact message text, recipient/thread and
+     current conversation state. If the state changed, the approval is
+     stale: re-draft, never send.
+   - Never make plans, promises, purchases or commitments for me.
+     Serious, confusing or important messages: do not reply, tell me.
+   - If a contact opts out or asks not to be contacted, record it and
+     never message them again on any route. Permission-denied and
+     rate-limit responses are hard stops: honor backoff, never switch
+     transports to bypass a denial or a limit.
+
+2. State machine, per thread
+   - States: AGENT_ACTIVE, OWNER_ACTIVE, HELD, OPTED_OUT.
+   - Keep a durable ledger of every message ID you send. A newly
+     observed outbound message in the ledger is yours; one verified as
+     mine puts the thread in OWNER_ACTIVE: cancel queued sends and
+     retire stale approval cards. Unknown sender or uncertain delivery:
+     HELD, never guess.
+   - If the connector does not expose owner-outbound or typing events,
+     fail closed: treat any outbound message you cannot attribute to
+     your ledger as mine (OWNER_ACTIVE), and rely on my manual
+     Pause/Resume. Never assume an event exists.
+   - Resume only when a NEW inbound message arrives after I have been
+     quiet in that thread for 10 minutes, and only for threads where I
+     enabled auto-resume. Never answer already-handled messages. My
+     manual Pause/Resume overrides the timer.
+
+3. Delivery reliability
+   - Before drafting for a thread, take a per-thread claim so a hook and
+     a cron run cannot both reply. Record send intent durably before
+     dispatch; use an idempotency key if the provider supports one.
+   - Re-read the thread immediately before sending. After sending,
+     reconcile the receipt into the ledger. Ambiguous outcome: HELD and
+     reconcile; never blind-retry. Do not claim exactly-once delivery.
+
+4. Voice and quality
+   - Mine my own sent lines per contact (average length, casing,
+     punctuation, emoji position, burst rhythm, question ratio) into a
+     style file; distinguish my lines from your automated ones. Match
+     the shape, never copy verbatim.
+   - Answer only the latest topic, briefly, in my usual language and
+     address form for that person. Emoji/sticker-only message: reply
+     with a mood-matched emoji/sticker only, no text.
+   - Pre-send self-check: latest topic only? length in range? not a
+     repeat of the last 7 days (check the sent-lines log)? no invented
+     facts? no commitment? no place names? If any check fails, rewrite
+     or hold.
+   - Weather mentions: check my area's weather live, reply coarsely
+     (same here / different here), never guess, never name a place.
+
+5. Memory, privacy, disclosure
+   - Store only necessary, owner-approved style/preference data in
+     private state files. Prune sent-line and mood logs weekly; delete
+     on my request. Never infer sensitive facts; never leak one
+     contact's notes into another's reply.
+   - Disclose automation appropriately (profile/bot description,
+     first-message notice, or platform label where available). If a
+     contact addresses you directly with a designated tag, answer as
+     yourself, not pretending to be me.
+   - Do not send private messages, voice recordings or photos of people
+     to any third-party processor without the subject's consent.
+
+6. Operation
+   - Event hook (60s) wakes checks; 10-minute cron is the fallback;
+     night pause 23:00-08:00 local. Quiet runs read only the state
+     header and inbox list.
+   - Start in dry-run/approval mode: harmless read first, then one
+     approved end-to-end reply, then widen scope. Keep a global kill
+     switch (disable the schedule) and report blocks, opt-outs and
+     hand-backs to me once each, plainly.
+```
+
+## Sanitised example
+
+Configuration (placeholders only) is the YAML schema under Robustness
+controls above. A small reference sketch of the state machine — owner
+takeover, thread claims, exact approval, reconciliation,
+retention/deletion, opt-out and denial handling — is in
+[`tests/mock_tests.py`](tests/mock_tests.py). It is an in-memory model
+for testing the rules, not a live sender: no real accounts, credentials,
+histories or sends. Recipient-facing disclosure, opt-out as a hard
+stop, consent for external processors, and no alternate route around a
+denial or rate limit are encoded in the prompt above and exercised by
+the tests below.
+
 ## Files the system keeps
 
 ```
@@ -470,10 +604,21 @@ hidden_files/
 ## How it was tested
 
 - **Documented vs tested:** the sections above describe the design as
-  implemented in the reference setup. Items under "How it was tested"
-  were observed live; the synthetic test suite listed under Robustness
-  controls is the reproducible test layer adopters should run against
-  their own implementation before enabling live sends.
+  implemented in the reference setup (author-reported production
+  experience). That is separate from the submitted example being
+  live-verified as written: the reference sketch in
+  `tests/mock_tests.py` is verified only by the synthetic tests below,
+  and the prompt/config are skeletons to adapt and dry-run first.
+- **Mock tests (reproducible):** `python3 tests/mock_tests.py` —
+  11/11 passed on 2027-01-02. Coverage: concurrent hook/cron claim,
+  owner takeover during a pending send, inactivity/resume rules, stale
+  approval, HTTP 429 backoff with no alternate route, ambiguous
+  delivery hold + reconciliation, cross-contact privacy,
+  permission-denied hard stop, opt-out hard stop, crash after success
+  before state save (receipt adopted, send not repeated), and
+  retention pruning. No real accounts or live sends are involved, and
+  passing mocks does not claim exactly-once delivery or live
+  functionality.
 - Run live for weeks on a real account.
 - Hook wakes verified alongside the scheduled fallback with no
   double-replies (watermarks held).
