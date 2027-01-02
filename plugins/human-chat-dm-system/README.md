@@ -214,6 +214,15 @@ chat history have been removed; only placeholders are used
   - Natural topics come from the owner's real day (gym, weather, sport,
     game events) only when true and known; events are never invented.
   - *Benefit:* small talk grounded in reality.
+- **Weather-aware replies**
+  - When a contact mentions the weather where they are (fog, sun, rain,
+    cloud, cold, heat), the owner's local weather is checked live before
+    replying, and the reply compares naturally: matching conditions get a
+    "same here", different conditions get a light contrast.
+  - Weather is never invented; if the live check fails, the reply carries
+    no weather claim.
+  - *Benefit:* a tiny, verifiable detail that makes the reply feel present
+    in the owner's actual place and moment.
 
 ### 4. Voice, shares and media
 
