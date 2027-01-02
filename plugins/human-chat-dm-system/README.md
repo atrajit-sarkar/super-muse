@@ -345,6 +345,15 @@ chat history have been removed; only placeholders are used
   - Idle auto-resume never clears safety stops: manual pause, unknown
     sender/delivery (`HELD`), permission denial and opt-out clear only
     through the owner's explicit manual Resume (opt-out never clears).
+  - Stop reasons are separate flags (opted-out, paused, safety-hold,
+    owner-active); ordinary conversation activity — including a verified
+    owner message followed by a newer inbound — never erases a stop.
+    Recovery is reason-appropriate: opt-out needs fresh valid consent,
+    pause/hold need the owner's explicit Resume, an ambiguous send needs
+    matched reconciliation. A pause/resume cycle never clears opt-out.
+  - Resume and dispatch require evidence, not omitted values: a verified
+    inbound arrival time after the idle window ends, and the exact active
+    claim worker at dispatch (an omitted worker is blocked, zero calls).
   - A manual Pause/Resume control overrides the idle timer at any time.
   - *Benefit:* the owner can step into any conversation without the agent
     talking over them, and resumption is predictable, not surprising.
@@ -512,24 +521,35 @@ reads before acting.
    - Resume only from a verified OWNER_ACTIVE state, when a genuinely
      newer inbound message arrives after I have been quiet in that
      thread for 10 minutes, and only for threads where I enabled
-     auto-resume. Never answer already-handled messages. The idle timer
-     never clears HELD, PAUSED, permission denial or opt-out; only my
-     explicit manual Resume clears a hold/pause, and opt-out never
-     clears. While HELD or PAUSED, dispatch nothing at all.
+     auto-resume. Require verified arrival evidence after the idle
+     window; unknown arrival time means no resume. Never answer
+     already-handled messages. Keep stop reasons as separate flags:
+     ordinary activity, including my own later messages, never erases
+     opt-out, pause or a safety hold. The idle timer never clears HELD,
+     PAUSED, permission denial or opt-out; only my explicit manual
+     Resume clears a hold/pause, a pause/resume cycle never clears
+     opt-out, and opt-out clears only with fresh valid consent. While
+     HELD or PAUSED, dispatch nothing at all.
 
 3. Delivery reliability
    - Before drafting for a thread, take a per-thread claim so a hook and
      a cron run cannot both reply, and enforce authorization (draft-only
-     never sends) and that claim again at dispatch. Record send intent
-     durably before dispatch; use an idempotency key if the provider
-     supports one.
+     never sends) and the exact active claim worker again at dispatch;
+     an omitted or mismatched worker is blocked. Record send intent
+     durably before dispatch, with intent identity unique and bound to
+     the thread; use an idempotency key if the provider supports one.
    - Re-read the thread immediately before sending. After sending,
      reconcile the receipt into the ledger, matched to that specific
-     send intent; unrelated or missing receipt evidence preserves the
-     pending intent and the hold. Ambiguous outcome: HELD and reconcile;
-     never blind-retry. On 429, persist a retry-not-before timestamp
-     honoring Retry-After and dispatch nothing until it passes. Do not
-     claim exactly-once delivery.
+     send intent and thread; cross-thread, incomplete, unrelated or
+     missing receipt evidence preserves the unresolved intent and the
+     hold. Preserve an ambiguous intent separately from unsent
+     approvals: my later activity may invalidate approvals but never
+     discards it, and reconciliation clears only its own hold reason,
+     never unrelated stops. Ambiguous outcome: HELD and reconcile;
+     never blind-retry or re-send. On 429, persist a retry-not-before
+     timestamp honoring Retry-After and dispatch nothing until it
+     passes. Persist stop flags and unresolved intents so they survive
+     restart. Do not claim exactly-once delivery.
 
 4. Voice and quality
    - Mine my own sent lines per contact (average length, casing,
@@ -633,7 +653,7 @@ hidden_files/
   `tests/mock_tests.py` is verified only by the synthetic tests below,
   and the prompt/config are skeletons to adapt and dry-run first.
 - **Mock tests (reproducible):** `python3 tests/mock_tests.py` —
-  18/18 passed on 2027-01-02. Coverage: concurrent hook/cron claim,
+  23/23 passed on 2027-01-02. Coverage: concurrent hook/cron claim,
   verified owner attribution and takeover during a pending send,
   inactivity/resume rules (verified owner-active only, genuinely newer
   inbound, opt-in), stale approval, HTTP 429 backoff persisted and
@@ -643,8 +663,16 @@ hidden_files/
   stop, crash after success before state save restored from a persisted
   snapshot (receipt adopted, send not repeated), retention pruning, and
   regression tests asserting **zero transport calls** while held,
-  paused, draft-only, unclaimed, stale, denied, opted-out or in
-  backoff. No real accounts or live sends are involved, and passing
+  paused, draft-only, unclaimed (including omitted worker), stale,
+  denied, opted-out or in backoff, plus full-sequence regressions:
+  every stop reason (opt-out, pause, unknown attribution, denial,
+  ambiguous delivery) surviving later verified owner activity and a
+  newer inbound, opt-out surviving a pause/resume cycle, ambiguous
+  intent preserved across owner activity and snapshot restart,
+  reconciliation never releasing unrelated stops, cross-thread and
+  incomplete receipts rejected, and resume requiring evidenced arrival
+  after the idle window, with normal resume only when the correct
+  recovery conditions are met. No real accounts or live sends are involved, and passing
   mocks does not claim exactly-once delivery or live functionality.
   Recipient disclosure, opt-out handling in a real inbox and privacy
   behaviour are written requirements in the prompt; only the state
