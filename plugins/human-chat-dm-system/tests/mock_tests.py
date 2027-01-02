@@ -27,7 +27,7 @@ class Thread:
         # Separate stop/activity flags; none erases another.
         self.opted_out = False
         self.paused = False
-        self.safety_hold = None                 # reason string or None
+        self.safety_hold = set()                # set of hold reasons
         self.owner_active = False
         self.agent_sent_ids = set()
         self.handled_inbound = set()
@@ -53,7 +53,16 @@ class Thread:
 
     @classmethod
     def restore(cls, snap):
-        th = cls(snap["tid"]); th.__dict__ = copy.deepcopy(snap); return th
+        """Restart recovery: a durable intent recorded before dispatch may
+        or may not have reached the transport before a crash. Hold it as
+        unresolved for reconciliation; never blind-resend. (Synthetic
+        persistence model, not an exactly-once/filesystem guarantee.)"""
+        th = cls(snap["tid"]); th.__dict__ = copy.deepcopy(snap)
+        if th.pending is not None and th.unresolved is None:
+            th.unresolved = th.pending; th.pending = None
+            th.safety_hold.add("ambiguous_delivery")
+        th.claim = None                         # claims do not survive restart
+        return th
 
     # ---- attribution / stops ----
     def observe_outbound(self, message_id, now, verified_sender=None):
@@ -68,7 +77,7 @@ class Thread:
             self.state_version += 1
             self.last_owner_at = now
             return "owner"
-        self.safety_hold = "unknown_attribution"
+        self.safety_hold.add("unknown_attribution")
         self.pending = None
         self.state_version += 1
         return "unknown"
@@ -81,18 +90,33 @@ class Thread:
         It never clears opt-out or an unresolved ambiguous intent."""
         if self.opted_out:
             return False
-        cleared = self.paused or self.safety_hold is not None
+        cleared = self.paused or bool(self.safety_hold)
         self.paused = False
-        if self.unresolved is None:
-            self.safety_hold = None
+        self.pending = None                     # approvals from during a stop die
+        self.state_version += 1
+        # Generic resume never clears a permission denial (needs verified
+        # restored eligibility) nor an ambiguous hold with unresolved intent.
+        self.safety_hold = {r for r in self.safety_hold
+                            if r == "permission_denied"
+                            or (r == "ambiguous_delivery" and self.unresolved is not None)}
         return bool(cleared)
 
     def opt_out(self):
         self.opted_out = True; self.pending = None; self.state_version += 1
 
-    def record_consent(self):
-        """Fresh valid consent is the only way back from opt-out."""
-        self.opted_out = False
+    def record_consent(self, verified=False):
+        """Fresh valid recipient consent, externally verified, is the only
+        way back from opt-out. Arbitrary events never imply it."""
+        if verified:
+            self.opted_out = False
+        return not self.opted_out
+
+    def restore_eligibility(self, verified=False):
+        """Verified restored connector eligibility is the only recovery
+        from a permission denial; generic resume cannot clear it."""
+        if verified:
+            self.safety_hold.discard("permission_denied")
+        return "permission_denied" not in self.safety_hold
 
     def maybe_resume(self, inbound_id, now, idle_minutes=10, inbound_at=None):
         """Idle auto-resume requires evidence: verified owner-active,
@@ -143,22 +167,27 @@ class Thread:
         if (self.pending is None or approval != self.pending
                 or approval["state_version"] != self.state_version):
             return "stale_approval"
+        # Durable in-flight intent is recorded BEFORE any transport call,
+        # so a crash mid-dispatch restarts into hold/reconcile.
+        self.unresolved = self.pending
         result = transport.send(self.tid, self.pending["text"],
                                 intent_id=self.pending["intent_id"])
         if result["status"] == "ok":
             self.agent_sent_ids.add(result["id"])
             self.sent.append((result["id"], self.pending["text"]))
-            self.pending = None
+            self.pending = None; self.unresolved = None
             return "sent"
         if result["status"] == "rate_limited":
             self.retry_not_before = now + result.get("retry_after", 3600)
+            self.unresolved = None              # provider refused: not delivered
             return "backoff"
         if result["status"] == "permission_denied":
-            self.safety_hold = "permission_denied"; self.pending = None
+            self.safety_hold.add("permission_denied"); self.pending = None
+            self.unresolved = None              # provider refused: not delivered
             return "denied"
-        # Ambiguous: preserve the intent separately; never re-send it.
-        self.unresolved = self.pending; self.pending = None
-        self.safety_hold = "ambiguous_delivery"
+        # Ambiguous: intent already recorded in-flight; preserve, never re-send.
+        self.pending = None
+        self.safety_hold.add("ambiguous_delivery")
         return "ambiguous"
 
     def reconcile(self, receipts):
@@ -175,8 +204,7 @@ class Thread:
                 self.agent_sent_ids.add(r["id"])
                 self.sent.append((r["id"], self.unresolved["text"]))
                 self.unresolved = None
-                if self.safety_hold == "ambiguous_delivery":
-                    self.safety_hold = None
+                self.safety_hold.discard("ambiguous_delivery")
                 return True
         return False
 
@@ -312,7 +340,8 @@ def t_optout_survives_owner_activity():
     assert th.state == "OPTED_OUT"
     th.pause(); assert not th.manual_resume()          # pause/resume cycle
     assert th.state == "OPTED_OUT"                     # never clears opt-out
-    th.record_consent()                                # fresh consent only
+    assert not th.record_consent()                     # unverified: no
+    th.record_consent(verified=True)                   # fresh consent only
     assert not th.opted_out
 
 def t_pause_survives_owner_activity():
@@ -323,14 +352,14 @@ def t_pause_survives_owner_activity():
 
 def t_unknown_hold_survives_owner_activity():
     th = _stop_then_owner_activity(lambda t: t.observe_outbound(None, 0))
-    assert th.safety_hold == "unknown_attribution"
+    assert th.safety_hold == {"unknown_attribution"}
 
 def t_denial_survives_owner_activity():
     def deny(t):
         t.claim_thread("hook"); ap = t.propose("hi")
         assert t.approve_and_send(ap, Transport("permission_denied"), "hook") == "denied"
     th = _stop_then_owner_activity(deny)
-    assert th.safety_hold == "permission_denied"
+    assert th.safety_hold == {"permission_denied"}
 
 def t_ambiguous_survives_owner_activity_and_reconciles():
     th, ap = ready(auto_resume=True); tr = Transport()
@@ -342,7 +371,7 @@ def t_ambiguous_survives_owner_activity_and_reconciles():
     # Matching reconciliation clears only the ambiguous hold; the thread
     # is still owner-active, so dispatch stays blocked until resume.
     assert th.reconcile([{"thread": "t1", "id": "msg-1", "intent_id": ap["intent_id"]}])
-    assert th.safety_hold is None and th.owner_active
+    assert not th.safety_hold and th.owner_active
     assert th.maybe_resume("in-2", 3600, inbound_at=3600)   # normal resume now
 
 def t_reconcile_never_releases_unrelated_stop():
@@ -370,7 +399,7 @@ def t_snapshot_preserves_stops_and_unresolved():
     th.opt_out()
     th2 = Thread.restore(th.snapshot())                # restart
     assert th2.opted_out and th2.unresolved is not None
-    assert th2.safety_hold == "ambiguous_delivery"
+    assert th2.safety_hold == {"ambiguous_delivery"}
     th2.observe_outbound("owner-1", 100, verified_sender="owner")
     assert not th2.maybe_resume("in-1", 3600, inbound_at=3600)
     assert_blocked(th2, Transport())
@@ -380,12 +409,53 @@ def t_snapshot_preserves_stops_and_unresolved():
 def t_crash_after_success_restores_snapshot():
     th, ap = ready(); tr = Transport()
     res = tr.send("t1", "hello", intent_id=ap["intent_id"])
-    th.unresolved = th.pending; th.pending = None      # ambiguous at crash
-    th.safety_hold = "ambiguous_delivery"
+    th.unresolved = th.pending; th.pending = None      # in-flight at crash
+    th.safety_hold.add("ambiguous_delivery")
     th2 = Thread.restore(th.snapshot())
     assert th2.reconcile([{"thread": "t1", "id": res["id"],
                            "intent_id": ap["intent_id"]}])
     assert th2.unresolved is None and tr.calls == 1    # not repeated
+
+def t_crash_before_receipt_save_predispatch_snapshot():
+    # Reviewer reproduction: snapshot after propose, transport succeeds,
+    # crash before receipt save, restore must hold, never blind-resend.
+    th = Thread("x"); th.claim_thread("hook"); ap = th.propose("hello")
+    tr = Transport(); snap = th.snapshot()
+    tr.send("x", "hello", intent_id=ap["intent_id"])    # possible success
+    rec = Thread.restore(snap)
+    assert rec.unresolved is not None and rec.pending is None
+    rec.claim_thread("hook")
+    assert rec.approve_and_send(ap, tr, "hook", 3600) == "held"
+    assert tr.calls == 1                                # no second send
+    # Missing receipt evidence: hold retained.
+    assert not rec.reconcile([])
+    assert rec.unresolved is not None
+    # Matching receipt reconciles.
+    assert rec.reconcile([{"thread": "x", "id": "msg-x-1",
+                           "intent_id": ap["intent_id"]}])
+    assert rec.unresolved is None
+
+def t_denial_preserved_through_unknown_and_resume():
+    th, ap = ready()
+    assert th.approve_and_send(ap, Transport("permission_denied"), "hook") == "denied"
+    th.observe_outbound(None, 100)                      # unknown afterwards
+    assert "permission_denied" in th.safety_hold        # denial not overwritten
+    th.manual_resume()
+    assert "permission_denied" in th.safety_hold        # generic resume cannot
+    assert_blocked(th, Transport())
+    assert not th.restore_eligibility()                 # unverified: no
+    assert th.restore_eligibility(verified=True)
+    th.manual_resume()
+    assert not th.safety_hold
+
+def t_approval_prepared_during_stop_invalid():
+    th = Thread("t"); th.pause(); th.claim_thread("hook")
+    ap = th.propose("while paused"); tr = Transport()
+    th.manual_resume()
+    assert th.approve_and_send(ap, tr, "hook") == "stale_approval"
+    assert tr.calls == 0
+    ap2 = th.propose("fresh after recovery")            # new approval required
+    assert th.approve_and_send(ap2, tr, "hook") == "sent" and tr.calls == 1
 
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("t_")]
 if __name__ == "__main__":

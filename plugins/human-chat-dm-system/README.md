@@ -354,6 +354,16 @@ chat history have been removed; only placeholders are used
   - Resume and dispatch require evidence, not omitted values: a verified
     inbound arrival time after the idle window ends, and the exact active
     claim worker at dispatch (an omitted worker is blocked, zero calls).
+  - Recovery gates are explicit and externally verified: fresh recipient
+    consent is the only opt-out recovery, verified restored eligibility
+    is the only permission-denial recovery (a later unknown event never
+    overwrites a denial, and generic resume cannot clear it), and any
+    approval prepared during a stop is invalid after recovery.
+  - The durable in-flight intent is recorded before any transport call;
+    a crash before receipt save restarts into hold/reconcile from the
+    actual pre-dispatch snapshot, never a blind resend, with or without
+    receipt evidence. This models persistence synthetically; it is not
+    an exactly-once or real filesystem guarantee.
   - A manual Pause/Resume control overrides the idle timer at any time.
   - *Benefit:* the owner can step into any conversation without the agent
     talking over them, and resumption is predictable, not surprising.
@@ -516,7 +526,7 @@ reads before acting.
      invalidated, never guess.
    - If the connector does not expose owner-outbound or typing events,
      fail closed: treat any outbound message you cannot attribute to
-     your ledger as mine (OWNER_ACTIVE), and rely on my manual
+     your ledger as unknown (HELD, never OWNER_ACTIVE), and rely on my manual
      Pause/Resume. Never assume an event exists.
    - Resume only from a verified OWNER_ACTIVE state, when a genuinely
      newer inbound message arrives after I have been quiet in that
@@ -528,8 +538,13 @@ reads before acting.
      opt-out, pause or a safety hold. The idle timer never clears HELD,
      PAUSED, permission denial or opt-out; only my explicit manual
      Resume clears a hold/pause, a pause/resume cycle never clears
-     opt-out, and opt-out clears only with fresh valid consent. While
-     HELD or PAUSED, dispatch nothing at all.
+     opt-out, and opt-out clears only with explicit fresh recipient
+     consent, externally verified — never inferred from an arbitrary
+     event. A permission denial is preserved through later events and
+     generic resume; it clears only with verified restored connector
+     eligibility. Any approval prepared during a stop is invalid after
+     recovery: require a new approval and repeat pre-dispatch checks.
+     While HELD or PAUSED, dispatch nothing at all.
 
 3. Delivery reliability
    - Before drafting for a thread, take a per-thread claim so a hook and
@@ -548,8 +563,13 @@ reads before acting.
      never unrelated stops. Ambiguous outcome: HELD and reconcile;
      never blind-retry or re-send. On 429, persist a retry-not-before
      timestamp honoring Retry-After and dispatch nothing until it
-     passes. Persist stop flags and unresolved intents so they survive
-     restart. Do not claim exactly-once delivery.
+     passes. Record the durable in-flight intent before any transport
+     call; on restart, an intent recorded before dispatch may or may not
+     have been delivered, so hold it for reconciliation and never
+     blind-resend, whether receipt evidence is present or missing.
+     Persist stop flags and unresolved intents so they survive restart.
+     This is a synthetic persistence model, not an exactly-once or real
+     filesystem guarantee. Do not claim exactly-once delivery.
 
 4. Voice and quality
    - Mine my own sent lines per contact (average length, casing,
@@ -598,8 +618,9 @@ retention/deletion, opt-out and denial handling — is in
 for testing the rules, not a live sender: no real accounts, credentials,
 histories or sends. Recipient-facing disclosure, opt-out as a hard
 stop, consent for external processors, and no alternate route around a
-denial or rate limit are encoded in the prompt above and exercised by
-the tests below.
+denial or rate limit are encoded in the prompt above as written
+requirements; they are not exercised by the mock tests, which verify
+only the state-machine behaviour listed under How it was tested.
 
 ## Files the system keeps
 
@@ -653,7 +674,7 @@ hidden_files/
   `tests/mock_tests.py` is verified only by the synthetic tests below,
   and the prompt/config are skeletons to adapt and dry-run first.
 - **Mock tests (reproducible):** `python3 tests/mock_tests.py` —
-  23/23 passed on 2027-01-02. Coverage: concurrent hook/cron claim,
+  26/26 passed on 2027-01-02. Coverage: concurrent hook/cron claim,
   verified owner attribution and takeover during a pending send,
   inactivity/resume rules (verified owner-active only, genuinely newer
   inbound, opt-in), stale approval, HTTP 429 backoff persisted and
@@ -672,7 +693,11 @@ hidden_files/
   reconciliation never releasing unrelated stops, cross-thread and
   incomplete receipts rejected, and resume requiring evidenced arrival
   after the idle window, with normal resume only when the correct
-  recovery conditions are met. No real accounts or live sends are involved, and passing
+  recovery conditions are met, crash-before-receipt-save from the
+  actual pre-dispatch snapshot (possible success and missing evidence),
+  denial preserved through later unknown events and generic resume
+  until verified eligibility, and approvals prepared during a stop
+  invalid after recovery. No real accounts or live sends are involved, and passing
   mocks does not claim exactly-once delivery or live functionality.
   Recipient disclosure, opt-out handling in a real inbox and privacy
   behaviour are written requirements in the prompt; only the state
