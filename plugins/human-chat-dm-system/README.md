@@ -83,10 +83,12 @@ chat history have been removed; only placeholders are used
   - A run reads only the relevant person's file.
   - *Benefit:* context stays precise without loading everyone's history.
 - **Send-limit (HTTP 429) handling**
-  - On a rate-limit block: stop API sends, notify the owner once per block,
-    keep cheap inbox reads, route needed replies through the browser,
-    probe the API at most once per 3 hours on a needed send, pause
-    proactive shares while blocked.
+  - On a rate-limit block: stop sends on that transport, notify the owner
+    once per block, keep cheap inbox reads, and honor the provider's
+    backoff. Do not switch transports to bypass a rate limit; a different
+    route is used only for content the API cannot carry at all (for
+    example voice notes), never to evade a 429. Probe at most once per
+    3 hours, on a needed send, and pause proactive shares while blocked.
   - Every send is verified in-thread; an "approved" API response is not
     treated as proof it landed.
   - *Benefit:* conversations continue through blocks, and no reply is ever
@@ -322,6 +324,108 @@ chat history have been removed; only placeholders are used
 
 ---
 
+### 8. Robustness controls (review-driven)
+
+- **Owner takeover and resume, per thread**
+  - A durable ledger records every agent-sent message ID, so a newly
+    observed outbound message can be classified: agent-sent, owner-sent,
+    or unknown.
+  - A verified owner send puts the thread in `OWNER_ACTIVE`: queued sends
+    are cancelled and stale approval cards retired.
+  - Unknown sender or uncertain delivery holds the thread; the system
+    never guesses. Typing signals are optional and connector-dependent.
+  - After a configurable inactivity period (default 10 minutes after the
+    last verified owner message), the agent may re-enter only when a
+    *new* inbound message arrives and only if the owner enabled
+    auto-resume for that thread. Already-handled messages are never
+    answered again.
+  - A manual Pause/Resume control overrides the idle timer at any time.
+  - *Benefit:* the owner can step into any conversation without the agent
+    talking over them, and resumption is predictable, not surprising.
+- **Per-contact permission and tone, kept separate**
+  - Style designation (friendship, family, professional, partner) is
+    separate from send authorization (draft-only, approval-card, or
+    explicitly configured auto-send scope).
+  - Default is draft/approval. Approvals are tied to the exact message,
+    recipient/thread and current conversation state; a changed state
+    invalidates a pending approval.
+  - Delegated replies are transparent to the owner at all times; fooling a
+    contact is never treated as a success metric. Where a contact can
+    address the assistant directly, the assistant answers as herself.
+  - *Benefit:* tone can be warm while authorization stays strict.
+- **Reliable delivery under concurrency**
+  - A watermark alone does not prevent hook/cron races, so each thread
+    send takes a per-thread lock or atomic claim before drafting.
+  - Send intent is recorded durably before dispatch, with an idempotency
+    key where the provider supports one.
+  - The thread is re-read immediately before sending; receipts are
+    reconciled after; ambiguous outcomes hold the thread instead of
+    retrying blindly.
+  - HTTP 429 means honor the rate limit and backoff (see above); another
+    transport is never used to bypass it.
+  - *Benefit:* no double-sends, no lost replies, no limit evasion.
+- **Safe memory and real context**
+  - Only necessary, owner-approved style and preference data is stored,
+    with retention and deletion controls; logs prune on schedule.
+  - Owner messages and automated messages are distinguished in every
+    training set and statistic.
+  - Sensitive facts are never inferred, and precise location is never
+    exposed in a reply: place names are not mentioned at all.
+  - Weather context is optional and coarse (same-here / different-here),
+    checked live, and never guessed.
+  - *Benefit:* the memory that makes replies human cannot quietly become
+    a privacy liability.
+- **Configuration schema (example)**
+  - ```yaml
+    owner:
+      handle: "@your_handle"
+      account_id: "YOUR_ACCOUNT_ID"
+    schedule:
+      hook_poll_seconds: 60
+      cron_fallback_minutes: 10
+      night_pause: ["23:00", "08:00"]
+      usage_slowdown_threshold_percent: 80
+    takeover:
+      idle_resume_minutes: 10
+      auto_resume_default: false
+    contacts:
+      person-a:
+        tone: friendship        # style designation
+        authorization: approval # draft | approval | auto
+        auto_resume: true
+        banned_topics: []
+      person-b:
+        tone: family
+        authorization: draft
+        auto_resume: false
+    guardrails:
+      no_commitments: true
+      serious_handback: true
+      mention_place_names: false
+    memory:
+      anti_repeat_days: 7
+      prune_logs_weekly: true
+    ```
+  - *Benefit:* behaviour is configured explicitly per contact instead of
+    buried in prose.
+- **Testable implementation**
+  - Documented features and reproducibly tested features are labelled
+    separately; a feature is "tested" only with a runnable check.
+  - Synthetic/mocked tests cover, with no real accounts or live sends:
+    - concurrent hook + cron on the same thread (single claim wins);
+    - owner takeover during a pending send (queue cancelled, card
+      retired);
+    - inactivity/resume (no reply to old messages, re-entry only on new
+      inbound);
+    - stale approval after conversation state changed (approval invalid);
+    - HTTP 429 (backoff honored, no transport bypass, owner notified
+      once);
+    - ambiguous delivery (hold, reconcile, no blind retry);
+    - cross-contact privacy (one contact's notes never leak into
+      another's reply).
+  - *Benefit:* the design can be evaluated and regression-tested without
+    touching a real inbox.
+
 ## Files the system keeps
 
 ```
@@ -365,6 +469,11 @@ hidden_files/
 
 ## How it was tested
 
+- **Documented vs tested:** the sections above describe the design as
+  implemented in the reference setup. Items under "How it was tested"
+  were observed live; the synthetic test suite listed under Robustness
+  controls is the reproducible test layer adopters should run against
+  their own implementation before enabling live sends.
 - Run live for weeks on a real account.
 - Hook wakes verified alongside the scheduled fallback with no
   double-replies (watermarks held).
