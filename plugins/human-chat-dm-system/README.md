@@ -289,8 +289,8 @@ chat history have been removed; only placeholders are used
     and state file in the same turn and read back before it is claimed
     done. A chat acknowledgement alone changes nothing.
 - **Scope is not mechanism**
-  - Turning people back on does not restart a paused mechanism (browser
-    check, watcher), and vice versa. Each is changed only when named.
+  - Turning people back on does not restart a paused mechanism (a watcher
+    or check job), and vice versa. Each is changed only when named.
 
 ### 7. Feedback and measurement
 
@@ -330,15 +330,21 @@ chat history have been removed; only placeholders are used
   - A durable ledger records every agent-sent message ID, so a newly
     observed outbound message can be classified: agent-sent, owner-sent,
     or unknown.
-  - A verified owner send puts the thread in `OWNER_ACTIVE`: queued sends
-    are cancelled and stale approval cards retired.
-  - Unknown sender or uncertain delivery holds the thread; the system
+  - A verified owner send (verified sender evidence from the connector,
+    not merely an unrecognized ID) puts the thread in `OWNER_ACTIVE`:
+    queued sends are cancelled and stale approval cards retired.
+  - Unknown/unverified attribution or uncertain delivery holds the thread
+    (`HELD`), invalidates pending approvals, and blocks dispatch
+    entirely — zero transport calls while held or paused. The system
     never guesses. Typing signals are optional and connector-dependent.
   - After a configurable inactivity period (default 10 minutes after the
-    last verified owner message), the agent may re-enter only when a
-    *new* inbound message arrives and only if the owner enabled
-    auto-resume for that thread. Already-handled messages are never
-    answered again.
+    last verified owner message), the agent may re-enter only from a
+    verified `OWNER_ACTIVE` state, only when a genuinely newer inbound
+    message arrives, and only if the owner enabled auto-resume for that
+    thread. Already-handled messages are never answered again.
+  - Idle auto-resume never clears safety stops: manual pause, unknown
+    sender/delivery (`HELD`), permission denial and opt-out clear only
+    through the owner's explicit manual Resume (opt-out never clears).
   - A manual Pause/Resume control overrides the idle timer at any time.
   - *Benefit:* the owner can step into any conversation without the agent
     talking over them, and resumption is predictable, not surprising.
@@ -357,12 +363,16 @@ chat history have been removed; only placeholders are used
   - A watermark alone does not prevent hook/cron races, so each thread
     send takes a per-thread lock or atomic claim before drafting.
   - Send intent is recorded durably before dispatch, with an idempotency
-    key where the provider supports one.
+    key where the provider supports one. Dispatch enforces authorization
+    (draft-only never sends) and the per-thread claim at send time, not
+    just at draft time; blocked states make zero transport calls.
   - The thread is re-read immediately before sending; receipts are
-    reconciled after; ambiguous outcomes hold the thread instead of
-    retrying blindly.
-  - HTTP 429 means honor the rate limit and backoff (see above); another
-    transport is never used to bypass it.
+    reconciled after, matched to the specific send intent — an unrelated
+    or missing receipt preserves the pending intent and the hold.
+    Ambiguous outcomes hold instead of retrying blindly.
+  - HTTP 429 persists a retry-not-before timestamp honoring Retry-After
+    and blocks dispatch until it passes; another transport is never used
+    to bypass a rate limit or a permission denial.
   - *Benefit:* no double-sends, no lost replies, no limit evasion.
 - **Safe memory and real context**
   - Only necessary, owner-approved style and preference data is stored,
@@ -489,26 +499,37 @@ reads before acting.
 2. State machine, per thread
    - States: AGENT_ACTIVE, OWNER_ACTIVE, HELD, OPTED_OUT.
    - Keep a durable ledger of every message ID you send. A newly
-     observed outbound message in the ledger is yours; one verified as
-     mine puts the thread in OWNER_ACTIVE: cancel queued sends and
-     retire stale approval cards. Unknown sender or uncertain delivery:
-     HELD, never guess.
+     observed outbound message in the ledger is yours; one with verified
+     sender evidence that it is mine puts the thread in OWNER_ACTIVE:
+     cancel queued sends and retire stale approval cards. An
+     unrecognized ID is NOT proof it was me: unknown/unverified
+     attribution or uncertain delivery means HELD, pending approvals
+     invalidated, never guess.
    - If the connector does not expose owner-outbound or typing events,
      fail closed: treat any outbound message you cannot attribute to
      your ledger as mine (OWNER_ACTIVE), and rely on my manual
      Pause/Resume. Never assume an event exists.
-   - Resume only when a NEW inbound message arrives after I have been
-     quiet in that thread for 10 minutes, and only for threads where I
-     enabled auto-resume. Never answer already-handled messages. My
-     manual Pause/Resume overrides the timer.
+   - Resume only from a verified OWNER_ACTIVE state, when a genuinely
+     newer inbound message arrives after I have been quiet in that
+     thread for 10 minutes, and only for threads where I enabled
+     auto-resume. Never answer already-handled messages. The idle timer
+     never clears HELD, PAUSED, permission denial or opt-out; only my
+     explicit manual Resume clears a hold/pause, and opt-out never
+     clears. While HELD or PAUSED, dispatch nothing at all.
 
 3. Delivery reliability
    - Before drafting for a thread, take a per-thread claim so a hook and
-     a cron run cannot both reply. Record send intent durably before
-     dispatch; use an idempotency key if the provider supports one.
+     a cron run cannot both reply, and enforce authorization (draft-only
+     never sends) and that claim again at dispatch. Record send intent
+     durably before dispatch; use an idempotency key if the provider
+     supports one.
    - Re-read the thread immediately before sending. After sending,
-     reconcile the receipt into the ledger. Ambiguous outcome: HELD and
-     reconcile; never blind-retry. Do not claim exactly-once delivery.
+     reconcile the receipt into the ledger, matched to that specific
+     send intent; unrelated or missing receipt evidence preserves the
+     pending intent and the hold. Ambiguous outcome: HELD and reconcile;
+     never blind-retry. On 429, persist a retry-not-before timestamp
+     honoring Retry-After and dispatch nothing until it passes. Do not
+     claim exactly-once delivery.
 
 4. Voice and quality
    - Mine my own sent lines per contact (average length, casing,
@@ -588,8 +609,10 @@ hidden_files/
   - A messaging connector for the owner's account (read inbox/threads,
     send with approval).
   - A scheduler (cron plus a lightweight event hook).
-  - A browser route for sends the API cannot carry (e.g. voice notes) and
-    for API-invisible threads.
+  - Content the API cannot carry (e.g. voice notes) and API-invisible
+    threads are simply out of scope for the connector route: they are
+    held for the owner, never routed around a denial, limit or
+    eligibility rule through another transport.
 - **Costs**
   - Hook polls are near-free; quiet scheduled runs are tiny while the job
     body stays short.
@@ -610,31 +633,39 @@ hidden_files/
   `tests/mock_tests.py` is verified only by the synthetic tests below,
   and the prompt/config are skeletons to adapt and dry-run first.
 - **Mock tests (reproducible):** `python3 tests/mock_tests.py` —
-  11/11 passed on 2027-01-02. Coverage: concurrent hook/cron claim,
-  owner takeover during a pending send, inactivity/resume rules, stale
-  approval, HTTP 429 backoff with no alternate route, ambiguous
-  delivery hold + reconciliation, cross-contact privacy,
-  permission-denied hard stop, opt-out hard stop, crash after success
-  before state save (receipt adopted, send not repeated), and
-  retention pruning. No real accounts or live sends are involved, and
-  passing mocks does not claim exactly-once delivery or live
-  functionality.
+  18/18 passed on 2027-01-02. Coverage: concurrent hook/cron claim,
+  verified owner attribution and takeover during a pending send,
+  inactivity/resume rules (verified owner-active only, genuinely newer
+  inbound, opt-in), stale approval, HTTP 429 backoff persisted and
+  enforced with no alternate route, ambiguous delivery hold with
+  intent-matched reconciliation (unmatched receipts preserve the hold),
+  cross-contact privacy, permission-denied hard stop, opt-out hard
+  stop, crash after success before state save restored from a persisted
+  snapshot (receipt adopted, send not repeated), retention pruning, and
+  regression tests asserting **zero transport calls** while held,
+  paused, draft-only, unclaimed, stale, denied, opted-out or in
+  backoff. No real accounts or live sends are involved, and passing
+  mocks does not claim exactly-once delivery or live functionality.
+  Recipient disclosure, opt-out handling in a real inbox and privacy
+  behaviour are written requirements in the prompt; only the state
+  machine behaviour above is actually tested by the harness.
 - Run live for weeks on a real account.
 - Hook wakes verified alongside the scheduled fallback with no
   double-replies (watermarks held).
 - Quiet runs stayed cheap after the job-body split (full rulebook loaded
   only when replying).
-- Rate-limit blocks fell back to browser sends and recovered on probe;
-  every send verified in-thread.
+- Rate-limit blocks were honored with backoff and recovered on a later
+  probe; every send verified in-thread. (Author-reported; the tested
+  behaviour is the backoff gate in the mock harness.)
 - Style mining produced per-person fingerprints (average reply length
   roughly 3–6 words, lowercase, almost no commas; emoji at line end;
   questions 0–2 per ~20 lines).
 - **Known limits**
   - Style statistics include earlier auto-replies (documented
     contamination).
-  - Some threads are invisible to the API and need the browser route; a
-    paused browser check means those threads may be missed until the owner
-    resumes it.
+  - Some threads are invisible to the API connector; those threads are
+    out of scope and may be missed. Inaccessibility is never a reason to
+    use an alternate route around platform restrictions.
   - Approval cards still require the owner's tap per send on platforms
     that enforce it; the system minimises everything around that tap
     instead of pretending it away.
